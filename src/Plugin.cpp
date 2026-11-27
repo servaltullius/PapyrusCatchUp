@@ -19,20 +19,20 @@ namespace
 
     constexpr auto legacyHooksRuntime = SKSE::RUNTIME_SSE_1_6_1170;
     constexpr auto pluginName = "PapyrusCatchUp";
-    constexpr auto pluginVersion = REL::Version{ 0, 3, 1, 0 };
+    constexpr auto pluginVersion = REL::Version{ 0, 3, 2, 0 };
     constexpr auto iniName = L"PapyrusCatchUp.ini";
 
     // Runtimes whose Address Library files were checked to hold every ID this plugin resolves
     // (tests/verify_call_sites.py). CommonLibSSE-NG ends the game with a message box when an ID is
     // missing, so a runtime that was not checked is refused at load instead of being tried.
-    // Only SE 1.5.97 and AE 1.6.1170 were also checked against their executables; the hook sites
-    // of the others are accepted only where they carry the same instruction prefixes.
+    // SE 1.5.97, AE 1.6.1170 and AE 1.7.104 were also checked against their executables; the hook
+    // sites of the others are accepted only where they carry the same instruction prefixes.
     // The GOG builds: the official GOG SKSE reports them with runtime type 1 in the last field
     // (skse_version.h RUNTIME_TYPE_GOG), CommonLibSSE-NG's constants with 0; both are accepted, as
     // no other 1.6.659 or 1.6.1179 executable exists.
     constexpr std::array supportedRuntimes{ SKSE::RUNTIME_SSE_1_5_97, REL::Version(1, 6, 640, 0),
         REL::Version(1, 6, 659, 0), REL::Version(1, 6, 659, 1), REL::Version(1, 6, 1130, 0), SKSE::RUNTIME_SSE_1_6_1170,
-        REL::Version(1, 6, 1179, 0), REL::Version(1, 6, 1179, 1) };
+        REL::Version(1, 6, 1179, 0), REL::Version(1, 6, 1179, 1), SKSE::RUNTIME_SSE_1_7_104 };
 
     constexpr bool IsSupportedRuntime(REL::Version version) noexcept
     {
@@ -445,9 +445,8 @@ SKSE_PLUGIN_VERSION = [] {
     info.PluginVersion(pluginVersion);
     info.UsesAddressLibrary();
     info.UsesUpdatedStructs();
-    // Clear kVersionIndependentEx_AddressLibraryV5 so SKSE for 1.7.x refuses cleanly instead of
-    // loading against an Address Library format this CommonLibSSE-NG build cannot read.
-    info.versionIndependenceEx = 0;
+    // versionIndependenceEx keeps CommonLibSSE-NG's default (Address Library format 5, which this
+    // build reads): SKSE for 1.7.x loads the plugin, and SKSEPluginLoad below decides by runtime.
     return info;
 }();
 

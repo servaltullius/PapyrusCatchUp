@@ -1,8 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 // The order the native-call queue must have after an extra cycle that moved waiting calls behind
@@ -17,28 +18,42 @@ namespace QueueOrder
     // ran; both stood behind the moved calls before the cycle or did not exist yet, so the result is
     // the queue as it was, without the calls that ran and with the new calls at the end.
     // A moved call that is not in `queued` is left out; a key that occurs twice keeps its place.
+    //
+    // Writes into `order` and uses `taken` as scratch; neither allocates when its capacity already
+    // covers `queued`, which matters to the caller that holds the VM's queue lock. The search is
+    // linear per moved call: the linked queue is bounded by the engine's node pool and few calls
+    // are moved, and the rebuild this serves is rare.
     template <class Key>
-    [[nodiscard]] std::vector<std::size_t> Restored(std::span<const Key> queued, std::span<const Key> moved)
+    void Restored(std::span<const Key> queued, std::span<const Key> moved, std::vector<std::size_t>& order,
+        std::vector<std::uint8_t>& taken)
     {
-        std::unordered_map<Key, std::size_t> place;
-        place.reserve(queued.size());
-        for (std::size_t i = 0; i < queued.size(); ++i) {
-            place.try_emplace(queued[i], i);  // the first one with this key
-        }
-        std::vector<bool> taken(queued.size(), false);
-        std::vector<std::size_t> order;
-        order.reserve(queued.size());
+        order.clear();
+        taken.assign(queued.size(), 0);
         for (const auto& key : moved) {
-            if (const auto found = place.find(key); found != place.end() && !taken[found->second]) {
-                taken[found->second] = true;
-                order.push_back(found->second);
+            const auto found = std::ranges::find(queued, key);  // the first one with this key
+            if (found == queued.end()) {
+                continue;
+            }
+            const auto index = static_cast<std::size_t>(found - queued.begin());
+            if (taken[index] == 0) {
+                taken[index] = 1;
+                order.push_back(index);
             }
         }
         for (std::size_t i = 0; i < queued.size(); ++i) {
-            if (!taken[i]) {
+            if (taken[i] == 0) {
                 order.push_back(i);
             }
         }
+    }
+
+    template <class Key>
+    [[nodiscard]] std::vector<std::size_t> Restored(std::span<const Key> queued, std::span<const Key> moved)
+    {
+        std::vector<std::size_t> order;
+        std::vector<std::uint8_t> taken;
+        order.reserve(queued.size());
+        Restored(queued, moved, order, taken);
         return order;
     }
 }

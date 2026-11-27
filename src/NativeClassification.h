@@ -248,11 +248,30 @@ struct ReviewedRead
     std::string_view name;
     NativeOrigin origin;
     std::uint64_t seCallbackID;  // game natives: SE 1.5.97 Address Library ID; SKSE natives: 0
-    std::uint64_t aeCallbackID;  // game natives: AE 1.6.x Address Library ID; SKSE natives: 0
+    std::uint64_t aeCallbackID;  // game natives: AE Address Library ID (1.6.x and 1.7.104); SKSE natives: 0
 };
 
-// SKSE natives were read in the v2.2.8 sources (packed as SKSE reports its version).
-inline constexpr std::uint32_t reviewedSKSEVersion = (2u << 24) | (2u << 16) | (8u << 4);
+// The SKSE versions for Skyrim 1.6.1170 whose natives below count as reads, packed as SKSE reports
+// its version. The natives were read in the v2.2.8 sources (verification/readlist-review/
+// skse64-2.2.8.md). 2.2.6, the 1.6.1170 build Nexus carried from 2024-01 until 2026-08, ships its
+// sources in the release archive: every file those natives and the SKSE helpers (StringUtil, Math)
+// use equals v2.2.8 except the item-ID hash (CalcItemId, GetEquipItemData), one face-preset address
+// and the added LookupFormByEditorID, none of which they reach
+// (verification/readlist-review/skse64-2.2.6.md).
+inline constexpr std::array<std::uint32_t, 2> reviewedSKSEVersions{
+    (2u << 24) | (2u << 16) | (6u << 4),
+    (2u << 24) | (2u << 16) | (8u << 4),
+};
+
+[[nodiscard]] constexpr bool IsReviewedSKSEVersion(std::uint32_t packedVersion) noexcept
+{
+    for (const auto reviewed : reviewedSKSEVersions) {
+        if (reviewed == packedVersion) {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline constexpr std::array<ReviewedRead, 44> reviewedReads{ {
     { "Actor", "GetEquippedArmorInSlot", NativeOrigin::kGame, 53875, 54684 },

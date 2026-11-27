@@ -13,6 +13,16 @@
 // Engaging follows a smoothed frame interval, not single frames: a game that
 // averages above the engage rate gets no extra cycles from an occasional slow
 // frame, and one that averages below it is not dropped by an occasional fast one.
+// A single long frame (a hitch, or the first frame after a loading screen or a menu)
+// says nothing about the frame rate that follows, so a sample counts for at most
+// `outlierFactor` times the engage interval, and the average starts at most at the
+// engage interval divided by `startMargin`. Until 0.3.1 one 700 ms hitch at 60 FPS
+// engaged for 2.5 s.
+//
+// What this costs: the average no longer follows the real mean when long frames are
+// mixed in. A game that hitches on fewer than one frame in seven does not engage
+// however long the hitches are, and a drop to 10 FPS or below takes five frames to
+// engage (0.5 s at 10 FPS, 1 s at 5 FPS) where it took one or two.
 class CatchUpPolicy
 {
 public:
@@ -25,6 +35,15 @@ public:
     static constexpr double maxIntervalMS = 1000.0;
     // Time constant of the frame-interval average that decides engaging.
     static constexpr double smoothingMS = 500.0;
+    // A frame interval enters the average as at most this many engage intervals (30 ms at the
+    // default 50 FPS). At 60 FPS five such frames in a row are needed to engage; a steady 30 or
+    // 40 FPS still engages within 0.15 to 0.3 s.
+    static constexpr double outlierFactor = 1.5;
+    // The average starts at most at the engage interval divided by this (16.7 ms, 60 FPS, at the
+    // default 50 FPS): the first frames after the gate opens are judged like frames of a game
+    // running 20% above the engage rate. Starting at the engage interval itself would let one more
+    // slow frame engage.
+    static constexpr double startMargin = 1.2;
 
     CatchUpPolicy() = default;
 
@@ -58,8 +77,8 @@ public:
     // `collected` says whether the hooks observed this frame's stock update, which the caller turns
     // on for the next frame while Engaged() holds after this call. A frame they did not observe runs
     // nothing and keeps no credit, so the first observed frame starts with its own share. After the
-    // gate opens this gives two frames without extra cycles: one without an interval, and one that
-    // only decides to observe.
+    // gate opens no extra cycle runs in the frame without an interval, in the frames that build the
+    // average up (about six at a steady 30 FPS, 0.2 s), or in the one that only decides to observe.
     [[nodiscard]] unsigned BeginFrame(double intervalMS, bool collected = true)
     {
         if (!std::isfinite(intervalMS) || intervalMS <= 0.0 || intervalMS > maxIntervalMS) {
@@ -67,10 +86,12 @@ public:
             return 0;
         }
         if (smoothedMS_ <= 0.0) {
-            smoothedMS_ = intervalMS;
+            // Never engaged by the first sample, however long that frame was.
+            smoothedMS_ = std::min(intervalMS, engageMS_ / startMargin);
         } else {
-            const double weight = 1.0 - std::exp(-intervalMS / smoothingMS);
-            smoothedMS_ += (intervalMS - smoothedMS_) * weight;
+            const double sample = std::min(intervalMS, engageMS_ * outlierFactor);
+            const double weight = 1.0 - std::exp(-sample / smoothingMS);
+            smoothedMS_ += (sample - smoothedMS_) * weight;
         }
         if (!Engaged() || !collected) {
             credit_ = 0.0;

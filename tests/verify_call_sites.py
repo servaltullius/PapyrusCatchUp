@@ -2,23 +2,25 @@
 
 1. Every Address Library ID the plugin resolves must exist in the Address Library file of each accepted
    runtime: SE IDs in version-1-5-97-0.bin, AE IDs in the versionlib files of AE 1.6.640, 1.6.659,
-   1.6.1130, 1.6.1170 and 1.6.1179. CommonLibSSE-NG ends the game when an ID is missing, so a gap here
-   is a crash at startup. Covered: the RelocationID constants and accessor vtables of
-   src/VMCatchUp.cpp, the game reads of src/NativeClassification.h, and the CommonLibSSE-NG singletons
-   the plugin reaches (UI, SkyrimVM). Counts are checked so that a change of declaration style cannot
-   shrink the set unnoticed.
+   1.6.1130, 1.6.1170, 1.6.1179 and 1.7.104 (the last in Address Library format 5). CommonLibSSE-NG
+   ends the game when an ID is missing, so a gap here is a crash at startup. Covered: the RelocationID constants and accessor vtables of
+   src/VMCatchUp.cpp, the game reads of src/NativeClassification.h, and the IDs CommonLibSSE-NG
+   resolves in code the plugin runs (LIBRARY_IDS below, listed by hand from its headers). Counts are
+   checked so that a change of declaration style cannot shrink the set unnoticed.
 2. The call-site rules of VMCatchUp.cpp (Chain::Verify, ResolveJob, src/CallSiteFinder.h) are replayed
-   on the stock SE 1.5.97 and AE 1.6.1170 executables (decrypted): functions must start a .pdata
+   on the stock SE 1.5.97 and AE 1.6.1170 executables (decrypted), and on AE 1.7.104 when its
+   executable is given: functions must start a .pdata
    entry, the job tail must match its 74-byte pattern with the scope calls on the stock empty
    functions, and every other site must be the only call to its target carrying its prefix (the
-   per-runtime prefix for the two retry sites). On 1.6.1170 every site must be the one the measured
-   0.3.0 builds patched at a fixed offset. Only stock code is replayed: the paths for calls that other
+   per-runtime prefix for the two retry sites). On 1.6.1170 and 1.7.104 every site must be the one
+   the measured 0.3.0 builds patched at a fixed offset in 1.6.1170. Only stock code is replayed: the paths for calls that other
    plugins redirected are covered by the C++ unit tests.
 
 The other AE runtimes have no executable here; in the game their sites are only accepted when they
 carry the same patterns, which this script cannot check.
 
 Usage: python tests/verify_call_sites.py <Address Library plugin folder> <1.5.97 SkyrimSE.exe> <1.6.1170 SkyrimSE.exe>
+           [<1.7.104 SkyrimSE.exe>]
 """
 
 import bisect
@@ -30,9 +32,19 @@ from pathlib import Path
 import pefile
 
 ROOT = Path(__file__).resolve().parent.parent
-AE_RUNTIMES = ("1-6-640-0", "1-6-659-0", "1-6-1130-0", "1-6-1170-0", "1-6-1179-0")
-# CommonLibSSE-NG singletons the plugin uses (UI::GetSingleton, SkyrimVM::GetSingleton): (SE, AE).
-LIBRARY_IDS = {"UI": (514178, 400327), "SkyrimVM": (514315, 400475)}
+AE_RUNTIMES = ("1-6-640-0", "1-6-659-0", "1-6-1130-0", "1-6-1170-0", "1-6-1179-0", "1-7-104-0")
+# IDs that CommonLibSSE-NG resolves in code the plugin runs, (SE, AE): the UI and SkyrimVM singletons,
+# BSFixedString's constructor and the string pool's release (UI::IsMenuOpen), the memory manager
+# (event sink registration, the overflow array of the queue) and Stack's destructor (the last
+# reference to a stack dropped here). Taken from the headers of the bundled v12.1.0; a CommonLibSSE-NG
+# update needs this list read again.
+LIBRARY_IDS = {
+    "UI": (514178, 400327), "SkyrimVM": (514315, 400475),
+    "BSFixedString::ctor": (67819, 69161), "BSStringPool::Entry::release": (67847, 69192),
+    "MemoryManager::GetSingleton": (11045, 11141), "MemoryManager::Allocate": (66859, 68115),
+    "MemoryManager::Reallocate": (66860, 68116), "MemoryManager::Deallocate": (66861, 68117),
+    "Stack::Dtor": (97742, 104480),
+}
 EXPECTED = {"functions": 18, "vtables": 3, "reads": 30}
 # Offsets of the E8 calls the 1.6.1170 builds measured until 0.3.0 patched, in their functions.
 AE1170_SITES = {
@@ -53,10 +65,17 @@ def require(condition, message):
 
 
 def read_address_library(path):
-    """Address Library v1/v2 files: id -> offset."""
+    """Address Library files of format 1, 2 (delta-packed) or 5 (dense array): id -> offset."""
     ids = {}
     with open(path, "rb") as f:
         fmt = struct.unpack("<i", f.read(4))[0]
+        if fmt == 5:
+            # version[4], name[64], pointer size, data format, count; then one uint32 offset per id
+            # (CommonLibSSE-NG REL/IDDB.h header_v5_t). A zero offset means the id is not assigned.
+            f.read(16 + 64)
+            _, _, count = struct.unpack("<3i", f.read(12))
+            offsets = struct.unpack(f"<{count}I", f.read(4 * count))
+            return {i: offset for i, offset in enumerate(offsets) if offset}
         require(fmt in (1, 2), f"{path}: unsupported format {fmt}")
         f.read(16)  # version
         f.read(struct.unpack("<i", f.read(4))[0])  # module name
@@ -200,9 +219,10 @@ def replay(image, ids, p, se):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
     library, se_exe, ae_exe = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    ae17_exe = Path(sys.argv[4]) if len(sys.argv) == 5 else None
     failed = False
     try:
         named, vtables, reads, patterns = source()
@@ -211,7 +231,7 @@ def main():
         sys.exit(1)
     pairs = list(named.values()) + vtables + reads + list(LIBRARY_IDS.values())
     se_all, ae_all = {se for se, _ in pairs}, {ae for _, ae in pairs}
-    print(f"IDs: {len(named)} constants, {len(vtables)} vtables, {len(reads)} game reads, {len(LIBRARY_IDS)} library singletons")
+    print(f"IDs: {len(named)} constants, {len(vtables)} vtables, {len(reads)} game reads, {len(LIBRARY_IDS)} CommonLibSSE-NG internals")
     tables = {"1-5-97-0": read_address_library(library / "version-1-5-97-0.bin")}
     for runtime in AE_RUNTIMES:
         tables[runtime] = read_address_library(library / f"versionlib-{runtime}.bin")
@@ -221,8 +241,12 @@ def main():
         print(f"{runtime.replace('-', '.')}: {len(wanted)} IDs, missing {missing}")
         failed |= bool(missing)
 
-    for label, exe, table, pick, se in (("SE 1.5.97", se_exe, tables["1-5-97-0"], 0, True),
-                                         ("AE 1.6.1170", ae_exe, tables["1-6-1170-0"], 1, False)):
+    replays = [("SE 1.5.97", se_exe, tables["1-5-97-0"], 0, True), ("AE 1.6.1170", ae_exe, tables["1-6-1170-0"], 1, False)]
+    if ae17_exe:
+        replays.append(("AE 1.7.104", ae17_exe, tables["1-7-104-0"], 1, False))
+    else:
+        print("AE 1.7.104: no executable given, call sites not replayed")
+    for label, exe, table, pick, se in replays:
         image = Image(exe)
         ids = {name: table[pair[pick]] for name, pair in named.items()}
         try:

@@ -35,7 +35,11 @@ namespace VMCatchUp
     struct Stats
     {
         std::uint64_t frames;
+        // Frames slower than the target rate (with a target of 84 Hz a 70 FPS frame is one).
         std::uint64_t slowFrames;
+        // Frames slower than the engage rate, each by its own interval: how much of the time the game
+        // really ran below it, whatever the smoothed average made of it.
+        std::uint64_t belowEngageFrames;
         // Frames whose smoothed frame rate was below the engage rate.
         std::uint64_t engagedFrames;
         std::uint64_t cycles;
@@ -70,8 +74,8 @@ namespace VMCatchUp
         std::uint64_t heldFrames;
         std::uint64_t overrunPauses;
         // Times the host's gate was found closed after a frame in which it was open. Each one
-        // restarts the frame-rate average and drops the owed cycles, so the two frames after the
-        // gate opens again run no extra cycle.
+        // restarts the frame-rate average and drops the owed cycles, so no extra cycle runs after
+        // the gate opens again until the average has built up (CatchUpPolicy::BeginFrame).
         std::uint64_t gateCloses;
         double extraMS;
         double maxFrameExtraMS;

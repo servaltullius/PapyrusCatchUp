@@ -2,6 +2,7 @@
 
 #include "CallSiteFinder.h"
 #include "CatchUpPolicy.h"
+#include "HookDiagnostics.h"
 #include "NativeClassification.h"
 #include "QueueOrder.h"
 #include "SlowFrameReport.h"
@@ -10,6 +11,7 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <format>
 #include <intrin.h>
 #include <optional>
 #include <span>
@@ -93,6 +95,141 @@ namespace
     {
         const auto image = ImageOf(REL::Module::get().base());
         return { image.begin, image.end };
+    }
+
+    // Whether `size` bytes at `address` are committed memory that may be read.
+    bool Readable(std::uintptr_t address, std::size_t size)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info)) {
+            return false;
+        }
+        constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 || (info.Protect & readable) == 0) {
+            return false;
+        }
+        const auto end = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        return address >= reinterpret_cast<std::uintptr_t>(info.BaseAddress) && size <= end - address;
+    }
+
+    // The file name of the loaded module that holds `address`; empty when none does.
+    std::string ModuleName(std::uintptr_t address)
+    {
+        HMODULE module{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(address), &module) || !module) {
+            return {};
+        }
+        // A full buffer means the path was cut off; mod managers make paths longer than MAX_PATH.
+        std::wstring path(MAX_PATH, L'\0');
+        DWORD length = 0;
+        for (;;) {
+            length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+            if (length == 0) {
+                return {};
+            }
+            if (length < path.size()) {
+                break;
+            }
+            if (path.size() >= 32768) {
+                return {};
+            }
+            path.resize(path.size() * 2);
+        }
+        const std::wstring_view full(path.data(), length);
+        const auto slash = full.find_last_of(L"\\/");
+        const auto name = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+        return SKSE::stl::utf16_to_utf8(name).value_or(std::string{});
+    }
+
+    // Names the code a redirected call leads to, for the log: a call another plugin hooked through
+    // SKSE's trampoline goes to a stub outside any module, and the stub jumps into that plugin.
+    // Follows at most three stubs; "another plugin" when the owner cannot be named (a hook made
+    // with another library's stub, for one).
+    std::string HookOwner(std::uintptr_t call)
+    {
+        constexpr std::size_t stubBytes = 14;
+        constexpr int maxStubs = 3;
+        if (!Readable(call, 5) || *reinterpret_cast<const std::uint8_t*>(call) != 0xE8) {
+            return "another plugin";
+        }
+        auto target = CallSiteFinder::CallTarget(call);
+        for (int hop = 0;; ++hop) {
+            if (auto name = ModuleName(target); !name.empty()) {
+                return name;
+            }
+            if (hop == maxStubs) {
+                break;
+            }
+            const std::size_t size = Readable(target, stubBytes) ? stubBytes : Readable(target, 5) ? 5 : 0;
+            if (size == 0) {
+                break;
+            }
+            const auto next = HookDiagnostics::StubTarget(target, { reinterpret_cast<const std::uint8_t*>(target), size });
+            if (!next) {
+                break;
+            }
+            target = *next;
+        }
+        return "another plugin";
+    }
+
+    // For the log when a hook site cannot be verified: where the function is and what stands before
+    // each call to the wanted target, so that a log from a runtime without a local executable shows
+    // what differs from the checked ones.
+    std::string DescribeSite(std::uintptr_t function, std::span<const std::uint8_t> code, std::uintptr_t target)
+    {
+        constexpr std::size_t shownCalls = 4;
+        constexpr std::size_t bytesBefore = 24;
+        const auto base = REL::Module::get().base();
+        if (code.empty()) {
+            return std::format("function +{:X} does not start an unwind entry inside the game", function - base);
+        }
+        const auto hits = CallSiteFinder::FindCallsTo(function, code, target);
+        auto text = std::format("function +{:X} ({} bytes), target +{:X}, {} call(s) to it", function - base, code.size(),
+            target - base, hits.size());
+        const auto bytesAt = [&](std::size_t call) {
+            const std::size_t start = call > bytesBefore ? call - bytesBefore : 0;
+            return HookDiagnostics::HexBytes(code.subspan(start, call - start + 1), bytesBefore + 1);
+        };
+        for (std::size_t i = 0; i < hits.size() && i < shownCalls; ++i) {
+            text += std::format("; +{:X} after [{}]", hits[i], bytesAt(hits[i]));
+        }
+        if (hits.empty() && code.size() >= 5) {
+            // No call to the target is left: the calls that lead out of the game are the ones another
+            // plugin redirected, among them most likely the wanted one. (An E8 inside another
+            // instruction can show up here too; the bytes before it tell.)
+            const auto image = GameBounds();
+            std::size_t shown = 0;
+            for (std::size_t i = 0; i + 5 <= code.size() && shown < shownCalls; ++i) {
+                if (code[i] == 0xE8 && !image.Holds(CallSiteFinder::CallTargetInBuffer(function, code, i))) {
+                    text += std::format("; call leaving the game at +{:X} ({}) after [{}]", i, HookOwner(function + i), bytesAt(i));
+                    ++shown;
+                }
+            }
+        }
+        return text;
+    }
+
+    // The owners of those calls that no longer lead to their stock target, each named once.
+    std::string HookOwners(std::initializer_list<std::pair<std::uintptr_t, std::uintptr_t>> callsAndStockTargets)
+    {
+        std::vector<std::string> owners;
+        for (const auto& [call, stock] : callsAndStockTargets) {
+            if (CallSiteFinder::CallTarget(call) == stock) {
+                continue;
+            }
+            auto owner = HookOwner(call);
+            if (std::ranges::find(owners, owner) == owners.end()) {
+                owners.push_back(std::move(owner));
+            }
+        }
+        std::string text;
+        for (const auto& owner : owners) {
+            text += text.empty() ? owner : ", " + owner;
+        }
+        return text.empty() ? std::string("another plugin") : text;
     }
 
     // Verifies the empty scope pair around TasksToJobs inside the "VM update" job:
@@ -414,7 +551,8 @@ namespace
                 if (*reinterpret_cast<const std::uint8_t*>(site.call) != 0xE8 ||
                     CallSiteFinder::CallTarget(site.call) != site.target) {
                     disabled.store(true, std::memory_order_relaxed);
-                    SKSE::log::warn("VM catch-up turned off: the {} call was changed by another plugin after installation", site.name);
+                    SKSE::log::warn("VM catch-up turned off: the {} call was changed by {} after installation", site.name,
+                        HookOwner(site.call));
                     return false;
                 }
             }
@@ -483,15 +621,15 @@ namespace
             }
             const auto runtimeVersion = REL::Module::get().version();
             const auto skseVersion = SKSE::GetSKSEVersion();
-            const bool reviewedSKSE = runtimeVersion == SKSE::RUNTIME_SSE_1_6_1170 && skseVersion == reviewedSKSEVersion;
+            const bool reviewedSKSE = runtimeVersion == SKSE::RUNTIME_SSE_1_6_1170 && IsReviewedSKSEVersion(skseVersion);
             skseImage = reviewedSKSE ?
                 ImageOf(reinterpret_cast<std::uintptr_t>(REX::W32::GetModuleHandleW(L"skse64_1_6_1170.dll"))) : ImageRange{};
             if (skseImage.end != 0) {
                 SKSE::log::info("VM catch-up reads: {} game natives and {} SKSE natives count as reads", gameEntries,
                     skseEntries);
             } else {
-                SKSE::log::info("VM catch-up reads: {} game natives count as reads; SKSE natives (StringUtil included) do not on Skyrim {} / SKSE {:08X} (reviewed: 1.6.1170 / SKSE {:08X})",
-                    gameEntries, runtimeVersion.string(), skseVersion, reviewedSKSEVersion);
+                SKSE::log::info("VM catch-up reads: {} game natives count as reads; SKSE natives (StringUtil included) do not on Skyrim {} / SKSE {:08X} (reviewed: 1.6.1170 with SKSE 2.2.6 or 2.2.8)",
+                    gameEntries, runtimeVersion.string(), skseVersion);
             }
         }
 
@@ -547,8 +685,9 @@ namespace
             if (!game && !skse) {
                 // Built by another plugin: its implementation was not read, whatever it is called.
                 // With SKSE not the reviewed version its own natives end here as well; Install has
-                // reported that, and the two cannot be told apart.
-                if (skseImage.end != 0) {
+                // reported that, and the two cannot be told apart. A listed game native never comes
+                // from SKSE, so for those the report holds on every runtime.
+                if (skseImage.end != 0 || (entry && entry->origin == NativeOrigin::kGame)) {
                     ReportRejected(slot, className, name, "another plugin registered it");
                 }
                 return false;
@@ -995,24 +1134,46 @@ namespace
         // again; the overflow array stays as it is, behind the linked queue. Caller holds
         // funcQueueLock, so no other thread sees the queue without these calls: every gameplay push
         // and the save path take that lock.
+        // Scratch of RebuildLinkedQueue, which runs under funcQueueLock. The capacity is taken once
+        // at Install, so a rebuild allocates there only when the linked queue holds more calls than
+        // that. One extra cycle runs at a time (stateLock), so the buffers are shared.
+        constexpr std::size_t rebuildCapacity = 1024;
+        std::vector<Message> rebuildTaken;
+        std::vector<std::uint64_t> rebuildKeys;
+        std::vector<std::uint64_t> rebuildMoved;
+        std::vector<std::size_t> rebuildOrder;
+        std::vector<std::uint8_t> rebuildFlags;
+
+        void ReserveRebuildScratch()
+        {
+            rebuildTaken.reserve(rebuildCapacity);
+            rebuildKeys.reserve(rebuildCapacity);
+            rebuildMoved.reserve(rebuildCapacity);
+            rebuildOrder.reserve(rebuildCapacity);
+            rebuildFlags.reserve(rebuildCapacity);
+        }
+
         void RebuildLinkedQueue(VirtualMachine* vm)
         {
             constexpr std::uint64_t noStack = ~std::uint64_t{ 0 };
-            std::vector<Message> taken;
-            std::vector<std::uint64_t> keys;
+            rebuildTaken.clear();
+            rebuildKeys.clear();
             Message scratch{};
             while (vm->funcMsgQueue.head && originalFirstPop(vm, &scratch)) {
                 const auto* stack = scratch.stack.get();
-                keys.push_back(stack ? std::uint64_t{ stack->stackID } : noStack);
-                taken.push_back(scratch);
+                rebuildKeys.push_back(stack ? std::uint64_t{ stack->stackID } : noStack);
+                rebuildTaken.push_back(scratch);
             }
             scratch.stack.reset();
             scratch.funcQuery.reset();
-            const std::vector<std::uint64_t> moved(movedBehind.begin(), movedBehind.end());
+            rebuildMoved.assign(movedBehind.begin(), movedBehind.end());
+            QueueOrder::Restored<std::uint64_t>(rebuildKeys, rebuildMoved, rebuildOrder, rebuildFlags);
             bool linked = true;
-            for (const auto index : QueueOrder::Restored<std::uint64_t>(keys, moved)) {
-                linked = PushBack(vm, taken[index]) && linked;
+            for (const auto index : rebuildOrder) {
+                linked = PushBack(vm, rebuildTaken[index]) && linked;
             }
+            // Drops the references the taken messages held; the queue holds its own again.
+            rebuildTaken.clear();
             if (!linked) {
                 TurnOffForQueue("the linked queue did not take back the calls that were taken from it");
             }
@@ -1156,18 +1317,27 @@ namespace
             std::uintptr_t queueCall{};
         };
 
+        // A call site that another plugin had redirected before this module looked, and that plugin's
+        // file name. The name is taken at once: after installation the call leads to this module.
+        struct ChainedSite
+        {
+            const char* name;
+            std::string owner;
+        };
+
         bool ResolveUnique(std::uintptr_t function, std::span<const std::uint8_t> code, std::uintptr_t target,
             std::span<const PatternByte> prefix, const char* name, std::uintptr_t& outCall,
-            std::vector<const char*>& chained, CallSiteFinder::Bounds image)
+            std::vector<ChainedSite>& chained, CallSiteFinder::Bounds image)
         {
             const auto match = CallSiteFinder::FindUniqueCall(function, code, target, prefix, image);
             if (!match) {
-                SKSE::log::warn("VM catch-up: could not locate {} call site on this runtime", name);
+                SKSE::log::warn("VM catch-up: could not locate {} call site on this runtime: {}", name,
+                    DescribeSite(function, code, target));
                 return false;
             }
             outCall = function + match->callOffset;
             if (match->chained) {
-                chained.push_back(name);
+                chained.push_back({ name, HookOwner(outCall) });
             }
             return true;
         }
@@ -1187,46 +1357,64 @@ namespace
             return false;
         }
 
-        bool ResolveJob(Mode wanted, std::uintptr_t job, JobSites& out, std::vector<const char*>& chained, CallSiteFinder::Bounds image)
+        bool ResolveJob(Mode wanted, std::uintptr_t job, JobSites& out, std::vector<ChainedSite>& chained, CallSiteFinder::Bounds image)
         {
             const auto code = FunctionCode(job, 0x180);
             const auto scopeCtorTarget = jobScopeCtorID.address();
             const auto scopeDtorTarget = jobScopeDtorID.address();
-            if (code.empty() || !IsEmptyJobScope(scopeCtorTarget, scopeDtorTarget)) {
+            if (code.empty()) {
+                SKSE::log::warn("VM catch-up: gameplay VM job at +{:X} does not start an unwind entry inside the game",
+                    job - REL::Module::get().base());
+                return false;
+            }
+            if (!IsEmptyJobScope(scopeCtorTarget, scopeDtorTarget)) {
                 SKSE::log::warn("VM catch-up: gameplay VM job scope differs from expected empty wrapper");
                 return false;
             }
             const auto tails = CallSiteFinder::FindPattern(code, jobTailPattern);
             if (tails.size() != 1 || tails[0] + jobTailPattern.size() > code.size()) {
-                SKSE::log::warn("VM catch-up: gameplay VM job tail (TasksToJobs, submit, wait, reset) could not be verified");
+                // The tail starts at +0x50 on the checked runtimes; the bytes from +0x40 show what
+                // stands there instead.
+                constexpr std::size_t dumpFrom = 0x40;
+                constexpr std::size_t dumpBytes = 0x70;
+                SKSE::log::warn("VM catch-up: gameplay VM job tail (TasksToJobs, submit, wait, reset) could not be verified: "
+                                "job +{:X} ({} bytes), {} match(es), bytes from +{:X} [{}]",
+                    job - REL::Module::get().base(), code.size(), tails.size(), dumpFrom,
+                    code.size() > dumpFrom ? HookDiagnostics::HexBytes(code.subspan(dumpFrom), dumpBytes) : std::string{});
                 return false;
             }
             const auto tail = job + tails[0];
             // The extra cycles call TasksToJobs without the scope, so its calls must reach the empty
             // stock functions; submit, wait and reset may lead into another plugin's hook, which the
             // extra cycles then call too.
+            const auto submitTarget = jobsSubmitID.address();
+            const auto waitTarget = jobsWaitID.address();
+            const auto resetTarget = jobsResetID.address();
             bool tailChained = false;
             if (!TailCallFits(tail + tailScopeCtor, scopeCtorTarget, false, image, tailChained) ||
                 !TailCallFits(tail + tailScopeDtor, scopeDtorTarget, false, image, tailChained) ||
-                !TailCallFits(tail + tailSubmit, jobsSubmitID.address(), true, image, tailChained) ||
-                !TailCallFits(tail + tailWait, jobsWaitID.address(), true, image, tailChained) ||
-                !TailCallFits(tail + tailReset, jobsResetID.address(), true, image, tailChained)) {
-                SKSE::log::warn("VM catch-up: a gameplay VM job tail call leads somewhere unexpected");
+                !TailCallFits(tail + tailSubmit, submitTarget, true, image, tailChained) ||
+                !TailCallFits(tail + tailWait, waitTarget, true, image, tailChained) ||
+                !TailCallFits(tail + tailReset, resetTarget, true, image, tailChained)) {
+                SKSE::log::warn("VM catch-up: a gameplay VM job tail call leads somewhere unexpected: job +{:X}, tail [{}]",
+                    job - REL::Module::get().base(), HookDiagnostics::HexBytes(code.subspan(tails[0], jobTailPattern.size()), jobTailPattern.size()));
                 return false;
             }
             if (wanted == Mode::kCarried) {
                 const auto update = CallSiteFinder::FindUniqueCall(job, code, skyrimVMUpdateGameID.address(), updateGamePrefix, image);
                 if (!update || job + update->callOffset >= tail) {
-                    SKSE::log::warn("VM catch-up: gameplay VM update call could not be located");
+                    SKSE::log::warn("VM catch-up: gameplay VM update call could not be located: {}",
+                        DescribeSite(job, code, skyrimVMUpdateGameID.address()));
                     return false;
                 }
                 out.updateGame = job + update->callOffset;
                 if (update->chained) {
-                    chained.push_back("gameplay VM update");
+                    chained.push_back({ "gameplay VM update", HookOwner(out.updateGame) });
                 }
             }
             if (tailChained) {
-                chained.push_back("gameplay VM job");
+                chained.push_back({ "gameplay VM job", HookOwners({ { tail + tailSubmit, submitTarget },
+                                                           { tail + tailWait, waitTarget }, { tail + tailReset, resetTarget } }) });
             }
             out.submitCall = tail + tailSubmit;
             out.waitCall = tail + tailWait;
@@ -1234,7 +1422,7 @@ namespace
             return true;
         }
 
-        bool Verify(Mode wanted, bool observeQueuedCalls, ResolvedSites& sites, std::vector<const char*>& chained)
+        bool Verify(Mode wanted, bool observeQueuedCalls, ResolvedSites& sites, std::vector<ChainedSite>& chained)
         {
             const auto image = GameBounds();
             const bool se = REL::Module::IsSE();
@@ -1250,15 +1438,17 @@ namespace
 
             const auto drainCode = FunctionCode(drain, 0x400);
             const auto updateCode = FunctionCode(update, 0x1000);
-            const auto pops = CallSiteFinder::FindExactCalls(drain, drainCode, popFuncMessageID.address(), 2, popPrefix, image);
+            const auto popTarget = popFuncMessageID.address();
+            const auto pops = CallSiteFinder::FindExactCalls(drain, drainCode, popTarget, 2, popPrefix, image);
             if (!pops || pops->callOffsets.size() != 2 || pops->callOffsets[0] >= pops->callOffsets[1]) {
-                SKSE::log::warn("VM catch-up: could not locate both queue pop call sites on this runtime");
+                SKSE::log::warn("VM catch-up: could not locate both queue pop call sites on this runtime: {}",
+                    DescribeSite(drain, drainCode, popTarget));
                 return false;
             }
             sites.firstPop = drain + pops->callOffsets[0];
             sites.nextPop = drain + pops->callOffsets[1];
             if (pops->chained) {
-                chained.push_back("queue pop");
+                chained.push_back({ "queue pop", HookOwners({ { sites.firstPop, popTarget }, { sites.nextPop, popTarget } }) });
             }
 
             const std::span<const PatternByte> retryPassPrefix = se ? std::span<const PatternByte>(retryPassPrefixSE) :
@@ -1303,7 +1493,8 @@ namespace
                        !CallSiteFinder::FindCallsTo(tasklet, taskletCode, attempt).empty()) {
                 // SE 1.5.97: CodeTasklet::Run calls CodeTasklet::Resume once and AttemptFunctionCall
                 // never, so every call a tasklet makes passes the resume hook above.
-                SKSE::log::warn("VM catch-up: could not verify CodeTasklet::Run call path on this runtime");
+                SKSE::log::warn("VM catch-up: could not verify CodeTasklet::Run call path on this runtime: to Resume: {}; direct: {}",
+                    DescribeSite(tasklet, taskletCode, resume), DescribeSite(tasklet, taskletCode, attempt));
                 return false;
             } else {
                 sites.taskletCall = 0;
@@ -1454,20 +1645,18 @@ namespace
         return std::clamp(value * stockUpdateShare, minimumUpdateMS, maximumUpdateMS);
     }
 
-    void MaybeLog(Clock::time_point now)
+    // One report line from the counters since the last one; nothing when no frame was counted.
+    void LogStats()
     {
-        if (settings.logIntervalSeconds == 0 || now < nextLog) {
-            return;
-        }
-        nextLog = now + std::chrono::seconds(settings.logIntervalSeconds);
         if (stats.frames == 0) {
             return;
         }
         SKSE::log::info(
-            "VM catch-up: frames={} slow={} engaged={} avg_frame_ms={:.2f} extra_cycles={} with_tasklets={} extra_calls={} leftover_tasklets={} idle_stops={} "
+            "VM catch-up: frames={} slow={} below_engage={} engaged={} avg_frame_ms={:.2f} extra_cycles={} with_tasklets={} extra_calls={} leftover_tasklets={} idle_stops={} "
             "time_stops={} blocked_stops={} blocked_skips={} front_skips={} order_rebuilds={} guard_violations={} direct_changes={} frozen_stops={} held_frames={} overrun_pauses={} gate_closes={} extra_ms_per_frame={:.4f} max_frame_extra_ms={:.3f} max_update_ms={:.3f} "
             "max_batch_ms={:.3f} slowest_batch_tasklets={} max_batch_tasklets={}",
-            stats.frames, stats.slowFrames, stats.engagedFrames, stats.intervalMS / static_cast<double>(stats.frames), stats.cycles,
+            stats.frames, stats.slowFrames, stats.belowEngageFrames, stats.engagedFrames,
+            stats.intervalMS / static_cast<double>(stats.frames), stats.cycles,
             stats.taskletCycles, Chain::extraCalls.exchange(0, std::memory_order_relaxed), stats.leftoverTasklets, stats.idleStops,
             stats.timeStops, stats.blockedStops, stats.blockedSkips,
             Chain::frontSkips.exchange(0, std::memory_order_relaxed), Chain::orderRebuilds.exchange(0, std::memory_order_relaxed),
@@ -1476,6 +1665,34 @@ namespace
             stats.overrunPauses, stats.gateCloses, stats.extraMS / static_cast<double>(stats.frames), stats.maxFrameExtraMS, stats.maxUpdateMS,
             stats.maxBatchMS, stats.slowestBatchTasklets, stats.maxBatchTasklets);
         stats = {};
+    }
+
+    // The time of the last counted frame, for the report period.
+    Clock::time_point lastCountedFrame{};
+
+    // The periodic report. Its period counts gameplay time: it starts with the first counted
+    // frame, not at installation, and the time between two counted frames that a pause, a menu or a
+    // loading screen took is added to it. Otherwise the first frame after such a gap would write a
+    // line about the few frames before it (or, after a slow start, about that single frame).
+    void MaybeLog(Clock::time_point now)
+    {
+        if (settings.logIntervalSeconds == 0) {
+            return;
+        }
+        const auto period = std::chrono::seconds(settings.logIntervalSeconds);
+        const auto last = std::exchange(lastCountedFrame, now);
+        if (nextLog == Clock::time_point{}) {
+            nextLog = now + period;
+            return;
+        }
+        if (last != Clock::time_point{} && now - last > std::chrono::duration<double, std::milli>(CatchUpPolicy::maxIntervalMS)) {
+            nextLog += now - last;
+        }
+        if (now < nextLog) {
+            return;
+        }
+        nextLog = now + period;
+        LogStats();
     }
 
     // The periodic report is written from frames with the gate open. A gate that stayed closed would
@@ -1516,6 +1733,11 @@ namespace
         if (!gateOpen || !Chain::HooksIntact()) {
             if (gateOpen) {
                 closedSince = {};
+                // Extra cycles are off for good (a changed hook or a rule violation): what was counted
+                // until then, the violations among it, would otherwise never be written.
+                if (settings.logIntervalSeconds != 0) {
+                    LogStats();
+                }
             } else {
                 if (last != Clock::time_point{}) {
                     ++stats.gateCloses;
@@ -1541,6 +1763,9 @@ namespace
         stats.intervalMS += intervalMS;
         if (intervalMS > policy.TargetMS()) {
             ++stats.slowFrames;
+        }
+        if (intervalMS > policy.EngageMS()) {
+            ++stats.belowEngageFrames;
         }
         if (engaged) {
             ++stats.engagedFrames;
@@ -1637,6 +1862,10 @@ namespace
             Chain::inExtraCycle = true;
             Chain::blockedInCycle = false;
             Chain::movedBehind.clear();
+            // Per thread, and here rather than under funcQueueLock, where the skip rule fills it.
+            if (Chain::movedBehind.capacity() < Chain::rebuildCapacity) {
+                Chain::movedBehind.reserve(Chain::rebuildCapacity);
+            }
             vm->Update(budget);
             Chain::inExtraCycle = false;
             Chain::RestoreQueueOrder(vm);
@@ -1699,6 +1928,15 @@ namespace
         stats.cycles += ran;
         stats.extraMS += extraMS;
         stats.maxFrameExtraMS = std::max(stats.maxFrameExtraMS, extraMS);
+        if (Chain::disabled.load(std::memory_order_relaxed)) {
+            // A rule violation or a queue fault turned extra cycles off in this frame. What was counted
+            // goes into the log now (the next gameplay frame may never come), and the hooks stop
+            // collecting at once.
+            if (settings.logIntervalSeconds != 0) {
+                LogStats();
+            }
+            return false;
+        }
         MaybeLog(end);
         return engaged && !paused;
     }
@@ -1745,7 +1983,7 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
     }
     // Extra cycles are only installed together with the queue hooks that enforce the mode's rule.
     const auto sanitized = Sanitize(requested);
-    std::vector<const char*> chained;
+    std::vector<Chain::ChainedSite> chained;
     Chain::ResolvedSites sites{};
     if (!Chain::Verify(sanitized.mode, sanitized.observeQueuedCalls, sites, chained)) {
         SKSE::log::warn("VM catch-up disabled because the gameplay VM job or native-call queue layout could not be verified on Skyrim {}",
@@ -1767,7 +2005,8 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
         gameplayGate = gate;
         stats = {};
         previousCycle = {};
-        nextLog = Clock::now() + std::chrono::seconds(settings.logIntervalSeconds);
+        nextLog = {};
+        Chain::ReserveRebuildScratch();
         // Capacity once, so that recording a frame never allocates (see frameFunctions).
         frameCycles.reserve(CatchUpPolicy::maxPassLimit);
         frameFunctions.reserve(maxRecordedFunctions);
@@ -1784,8 +2023,8 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
         REL::Module::get().version().string(), settings.mode == Mode::kAccelerate ? "accelerate" : "carried",
         std::min(settings.engageHz, settings.targetHz), settings.targetHz, settings.maxPasses, settings.maxExtraMS,
         settings.mode == Mode::kAccelerate && Chain::skipBlocked.load(std::memory_order_relaxed));
-    for (const auto* name : chained) {
-        SKSE::log::info("VM catch-up: {} call was already hooked by another plugin; calls are passed through to it", name);
+    for (const auto& site : chained) {
+        SKSE::log::info("VM catch-up: {} call was already hooked by {}; calls are passed through to it", site.name, site.owner);
     }
     return true;
 }

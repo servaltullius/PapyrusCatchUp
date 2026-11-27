@@ -1,0 +1,5 @@
+[18:41:08.196] [18024] [I] PapyrusCatchUp v0-3-2-0
+[18:41:08.196] [18024] [I] Loaded PapyrusCatchUp v0-3-2-0 on Skyrim 1-7-104-0 (SKSE 02030010)
+[18:41:08.196] [18024] [I] The previous session's log was kept as PapyrusCatchUp-20261127-184046.log; 1 older log(s) removed, up to 50 are kept
+[18:41:08.279] [18024] [I] VM catch-up reads: 30 game natives count as reads; SKSE natives (StringUtil included) do not on Skyrim 1-7-104-0 / SKSE 02030010 (reviewed: 1.6.1170 with SKSE 2.2.6 or 2.2.8)
+[18:41:08.279] [18024] [I] Installed VM catch-up on Skyrim 1-7-104-0: mode=accelerate, below 50 FPS, target=84 Hz, max 4 extra cycles and 2.00 ms per frame, skip waiting calls=true

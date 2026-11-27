@@ -1,5 +1,6 @@
 #include "CallSiteFinder.h"
 #include "CatchUpPolicy.h"
+#include "HookDiagnostics.h"
 #include "IniValues.h"
 #include "LogHistory.h"
 #include "MenuGate.h"
@@ -40,6 +41,17 @@ namespace
             }
         }
         return cycles;
+    }
+
+    // Frames of one length until the policy engages, every allowed cycle used. Returns the frames.
+    int Engage(CatchUpPolicy& policy, double frameMS)
+    {
+        int frames = 0;
+        while (!policy.Engaged() && frames < 1000) {
+            (void)RunBusy(policy, frameMS, 1);
+            ++frames;
+        }
+        return frames;
     }
 
     bool Near(double value, double expected, double tolerance)
@@ -112,26 +124,33 @@ int main()
     Check(RunBusy(policy, 1000.0 / 60.0, 600) == 0, "60 FPS must not add cycles");
     Check(RunBusy(policy, 20.0, 600) == 0, "Exactly the target rate must not add cycles");
 
+    // The counts below are those of an engaged game; how long engaging takes is checked further down.
     // 42 FPS for 10 seconds: stock gives 420 cycles, the target needs 500.
     policy.Reset();
+    (void)Engage(policy, 1000.0 / 42.0);
     const unsigned at42 = RunBusy(policy, 1000.0 / 42.0, 420);
     Check(at42 >= 79 && at42 <= 80, "42 FPS must add the missing 80 cycles over 10 seconds");
 
     // 25 FPS: one extra cycle every frame.
     policy.Reset();
+    (void)Engage(policy, 40.0);
     Check(RunBusy(policy, 40.0, 250) == 250, "25 FPS must double the cycle rate");
 
     // 10 FPS: four extra cycles per frame reach 50 Hz exactly.
     policy.Reset();
+    (void)Engage(policy, 100.0);
     Check(RunBusy(policy, 100.0, 10) == 40, "10 FPS must reach the target with four extra cycles");
 
     // Below the reachable rate the per-frame limit holds.
     policy.Reset();
+    Check(policy.BeginFrame(400.0) == 0 && !policy.Engaged(), "The first frame alone never engages, however slow");
+    (void)Engage(policy, 400.0);
     Check(policy.BeginFrame(400.0) == 4, "Very slow frames must be capped at the pass limit");
     Check(policy.BeginFrame(400.0) == 4, "Unused credit must not exceed the pass limit");
 
     // Idle frames must not build a burst.
     policy.Reset();
+    (void)Engage(policy, 40.0);
     for (int i = 0; i < 100; ++i) {
         if (policy.BeginFrame(40.0) > 0) {
             policy.Idle();
@@ -171,11 +190,80 @@ int main()
     Check(RunBusy(split, 1000.0 / 55.0, 550) == 0 && !split.Engaged(), "55 FPS is above the engage rate: no extra cycles");
     Check(RunBusy(split, 20.0, 500) == 0, "Exactly 50 FPS must not engage");
     split.Reset();
-    Check(RunBusy(split, 1000.0 / 45.0, 450) >= 149 && split.Engaged(), "45 FPS engages and catches up toward 60 Hz");
+    const int framesAt45 = Engage(split, 1000.0 / 45.0);
+    Check(split.Engaged() && framesAt45 * (1000.0 / 45.0) <= 600.0, "45 FPS engages within 0.6 s");
+    Check(RunBusy(split, 1000.0 / 45.0, 450) >= 149, "45 FPS catches up toward 60 Hz");
     // One slow frame in a 60 FPS game does not engage.
     split.Reset();
     (void)RunBusy(split, 1000.0 / 60.0, 120);
     Check(split.BeginFrame(40.0) == 0 && !split.Engaged(), "A single 40 ms frame at 60 FPS must not engage");
+    // Nor does a hitch of any length: until 0.3.1 one 700 ms frame engaged for about 2.5 s.
+    for (const double hitch : { 100.0, 300.0, 700.0, 1000.0 }) {
+        split.Reset();
+        (void)RunBusy(split, 1000.0 / 60.0, 120);
+        bool engaged = split.BeginFrame(hitch) != 0 || split.Engaged();
+        for (int i = 0; i < 300; ++i) {
+            engaged = split.BeginFrame(1000.0 / 60.0) != 0 || split.Engaged() || engaged;
+        }
+        Check(!engaged, "One long frame among 60 FPS frames must not engage at all");
+    }
+    // Two long frames in a row do not engage either; a run of them does.
+    split.Reset();
+    (void)RunBusy(split, 1000.0 / 60.0, 120);
+    (void)split.BeginFrame(300.0);
+    (void)split.BeginFrame(300.0);
+    Check(!split.Engaged(), "Two long frames in a row at 60 FPS must not engage");
+    for (int i = 0; i < 6; ++i) {
+        (void)split.BeginFrame(300.0);
+    }
+    Check(split.Engaged(), "A run of long frames engages");
+    // The first frame after the gate opens (the end of a loading screen or a menu) is often long,
+    // and one more slow frame may follow it: neither engages a game that then runs at 60 FPS.
+    for (const double second : { 1000.0 / 60.0, 21.0, 300.0 }) {
+        split.Reset();
+        bool afterOpen = split.BeginFrame(600.0) != 0 || split.Engaged();
+        afterOpen = split.BeginFrame(second) != 0 || split.Engaged() || afterOpen;
+        for (int i = 0; i < 300; ++i) {
+            afterOpen = split.BeginFrame(1000.0 / 60.0) != 0 || split.Engaged() || afterOpen;
+        }
+        Check(!afterOpen, "A long first frame and one more slow frame, then 60 FPS, must not engage at all");
+    }
+    // The cost of ignoring long frames, stated so that a change of it is noticed: hitches on one
+    // frame in eight do not engage however long they are, on one frame in four they do, and a drop
+    // to 10 FPS takes five frames.
+    split.Reset();
+    (void)RunBusy(split, 1000.0 / 60.0, 120);
+    bool sparseHitches = false;
+    for (int i = 0; i < 400; ++i) {
+        sparseHitches = split.BeginFrame(i % 8 == 0 ? 300.0 : 1000.0 / 60.0) != 0 || split.Engaged() || sparseHitches;
+    }
+    Check(!sparseHitches, "Hitches on one frame in eight do not engage");
+    split.Reset();
+    (void)RunBusy(split, 1000.0 / 60.0, 120);
+    for (int i = 0; i < 400 && !split.Engaged(); ++i) {
+        (void)split.BeginFrame(i % 4 == 0 ? 300.0 : 1000.0 / 60.0);
+    }
+    Check(split.Engaged(), "Hitches on one frame in four engage");
+    split.Reset();
+    (void)RunBusy(split, 1000.0 / 60.0, 120);
+    Check(Engage(split, 100.0) == 5, "A drop from 60 to 10 FPS engages on the fifth frame");
+    // A steady 40 FPS engages within half a second, from 60 FPS and from a long first frame.
+    split.Reset();
+    (void)RunBusy(split, 1000.0 / 60.0, 120);
+    double msToEngage = 0.0;
+    while (!split.Engaged() && msToEngage < 5000.0) {
+        (void)split.BeginFrame(25.0);
+        msToEngage += 25.0;
+    }
+    Check(split.Engaged() && msToEngage <= 500.0, "A drop to 40 FPS engages within half a second");
+    split.Reset();
+    (void)split.BeginFrame(600.0);
+    msToEngage = 0.0;
+    while (!split.Engaged() && msToEngage < 5000.0) {
+        (void)split.BeginFrame(25.0);
+        msToEngage += 25.0;
+    }
+    Check(split.Engaged() && msToEngage <= 500.0, "40 FPS after a long first frame engages within half a second");
     // A sustained drop engages within about one time constant; a single fast frame does not drop it.
     split.Reset();
     (void)RunBusy(split, 1000.0 / 60.0, 120);
@@ -184,7 +272,8 @@ int main()
         (void)split.BeginFrame(1000.0 / 30.0);
         ++framesToEngage;
     }
-    Check(split.Engaged() && framesToEngage <= 30, "A drop to 30 FPS engages within a second");
+    Check(split.Engaged() && framesToEngage <= 15, "A drop to 30 FPS engages within half a second");
+    (void)RunBusy(split, 1000.0 / 30.0, 15);
     (void)split.BeginFrame(1000.0 / 60.0);
     Check(split.Engaged(), "One fast frame does not disengage");
     // Dropping credit keeps the average; a reset clears it.
@@ -198,22 +287,37 @@ int main()
         "A non-finite engage rate falls back to 50");
     Check(Near(CatchUpPolicy{}.EngageMS(), 20.0, 1e-9), "The default engage rate is 50");
 
-    // Hook frame sequence at 30 FPS after the gate opens: a frame without an interval, a frame that
-    // only decides to collect, then one extra cycle per frame.
+    // Hook frame sequence at 30 FPS after the gate opens: a frame without an interval, frames that
+    // build the average up, a frame that only decides to collect, then one extra cycle per frame.
     constexpr double slowMS = 1000.0 / 30.0;
+    // Measured frames until collecting turns on; none of them may run a cycle.
+    const auto untilCollecting = [slowMS](HookFrames& frames) {
+        int measured = 0;
+        bool ranEarly = false;
+        while (!frames.collecting && measured < 100) {
+            ranEarly = frames.Frame(slowMS) != 0 || ranEarly;
+            ++measured;
+        }
+        return ranEarly ? -1 : measured;
+    };
     HookFrames hook;
     Check(hook.Frame(0.0) == 0 && !hook.collecting, "The first frame after the gate opens has no interval and does not collect");
-    Check(hook.Frame(slowMS) == 0 && hook.collecting, "The first measured slow frame runs nothing and turns collecting on");
+    Check(hook.Frame(slowMS) == 0 && !hook.collecting, "The first measured frame only starts the average");
+    const int toCollect = untilCollecting(hook);
+    Check(toCollect >= 1 && toCollect <= 8, "A steady 30 FPS turns collecting on within 0.3 s, running nothing before");
     Check(hook.policy.Credit() == 0.0, "A frame that was not collected keeps no credit");
-    Check(hook.Frame(slowMS) == 1, "The first collected frame runs its own cycle only, not the one before it");
+    Check(hook.Frame(slowMS) == 1, "The first collected frame runs its own cycle only, not the ones before it");
     Check(hook.Frame(slowMS) == 1 && hook.Frame(slowMS) == 1, "Collected slow frames keep one cycle per frame");
     // A closed gate starts the sequence over.
     hook.GateClosed();
-    Check(hook.Frame(0.0) == 0 && hook.Frame(slowMS) == 0 && hook.Frame(slowMS) == 1,
-        "After the gate reopens two frames pass before an extra cycle");
+    Check(hook.Frame(0.0) == 0 && !hook.collecting, "A reopened gate starts without an interval");
+    const int afterReopen = untilCollecting(hook);
+    Check(afterReopen >= 2 && afterReopen <= 9 && hook.Frame(slowMS) == 1,
+        "After the gate reopens the average is built up again before an extra cycle runs");
     // A pause longer than a second is not a frame: the average and collecting start over.
     Check(hook.Frame(1500.0) == 0 && !hook.collecting, "A long gap stops collecting");
-    Check(hook.Frame(slowMS) == 0 && hook.Frame(slowMS) == 1, "After a long gap one frame decides and the next runs");
+    const int afterGap = untilCollecting(hook);
+    Check(afterGap >= 2 && afterGap <= 9 && hook.Frame(slowMS) == 1, "After a long gap the average is built up again");
     // Above the engage rate nothing is collected and nothing runs, however long it lasts.
     HookFrames fast;
     unsigned fastCycles = fast.Frame(0.0);
@@ -246,6 +350,7 @@ int main()
 
     // Changing the target changes the owed cycles: 60 Hz at 30 FPS needs one per frame.
     CatchUpPolicy sixty(60.0, 4);
+    (void)Engage(sixty, 1000.0 / 30.0);
     Check(RunBusy(sixty, 1000.0 / 30.0, 300) == 300, "60 Hz at 30 FPS must add one cycle per frame");
 
     // accelerate mode: reads by name continue within a frame; everything else waits for the next frame.
@@ -351,7 +456,11 @@ int main()
             }
         }
         Check(sound, "The reviewed-read table must be consistent");
-        Check(reviewedSKSEVersion == 0x02020080u, "The reviewed SKSE version is 2.2.8 in SKSE's packed form");
+        Check(IsReviewedSKSEVersion(0x02020080u) && IsReviewedSKSEVersion(0x02020060u),
+            "SKSE 2.2.8 and 2.2.6 are the reviewed versions, in SKSE's packed form");
+        Check(!IsReviewedSKSEVersion(0x02020070u) && !IsReviewedSKSEVersion(0x02020030u) &&
+                  !IsReviewedSKSEVersion(0x02000140u) && !IsReviewedSKSEVersion(0x02030010u) && !IsReviewedSKSEVersion(0),
+            "SKSE 2.2.7, 2.2.3, 2.0.20, 2.3.1 and an unknown version are not reviewed");
     }
     // A native whose class is not known is a change even when its name reads like a getter.
     Check(!IsSideEffectFreeNative("", "GetValue") && !IsSideEffectFreeNative("", "Trace") && !IsSideEffectFreeNative("Actor", ""),
@@ -384,6 +493,46 @@ int main()
         Check(order == std::vector<std::size_t>{ 3, 0, 1, 2 }, "A moved key that is not queued is left out, and a repeated key keeps its place");
         Check(QueueOrder::Restored<int>(Queue{}, moved).empty() && QueueOrder::Restored<int>(queued, Queue{}) == std::vector<std::size_t>{ 0, 1, 2, 3 },
             "An empty queue stays empty and a queue without moved calls stays as it is");
+        // The form the hook uses under the queue lock: caller's buffers, no allocation when they
+        // are large enough, same result, and reusable from one call to the next.
+        std::vector<std::size_t> into;
+        std::vector<std::uint8_t> flags;
+        into.reserve(64);
+        flags.reserve(64);
+        const auto* orderData = into.data();
+        const auto* flagData = flags.data();
+        QueueOrder::Restored<int>(queued, moved, into, flags);
+        Check(into == order && into.data() == orderData && flags.data() == flagData,
+            "The buffer form gives the same order without reallocating");
+        const Queue longer{ -7, 5, -3, 6, 8, -9 };
+        const Queue movedLonger{ -3, -9, -7, -3 };
+        QueueOrder::Restored<int>(longer, movedLonger, into, flags);
+        Check(into == std::vector<std::size_t>{ 2, 5, 0, 1, 3, 4 } && into == QueueOrder::Restored<int>(longer, movedLonger),
+            "Reused buffers hold only the new result, and a moved key named twice is taken once");
+        QueueOrder::Restored<int>(Queue{}, moved, into, flags);
+        Check(into.empty(), "The buffer form empties its output for an empty queue");
+    }
+
+    // Log text for hook sites: hex dumps and the stubs a redirected call leads to.
+    {
+        const std::array<std::uint8_t, 5> bytes{ 0x48, 0x8B, 0xCE, 0xE8, 0x0A };
+        Check(HookDiagnostics::HexBytes(bytes) == "48 8B CE E8 0A" && HookDiagnostics::HexBytes(bytes, 2) == "48 8B" &&
+                  HookDiagnostics::HexBytes({}).empty(),
+            "Bytes are written as upper-case hex up to the limit");
+        // SKSE's trampoline stub: jmp [rip+0] followed by the absolute address.
+        const std::array<std::uint8_t, 14> stub{ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x10, 0x32, 0x54, 0x76, 0xFE, 0x7F, 0x00, 0x00 };
+        Check(HookDiagnostics::StubTarget(0x7FF600001000ULL, stub) == std::uintptr_t{ 0x7FFE76543210ULL },
+            "An absolute-jump stub gives the address stored behind it");
+        Check(!HookDiagnostics::StubTarget(0x7FF600001000ULL, std::span(stub).first(13)),
+            "A stub cut short of its address is not decoded");
+        const std::array<std::uint8_t, 5> forward{ 0xE9, 0x10, 0x00, 0x00, 0x00 };
+        const std::array<std::uint8_t, 5> backward{ 0xE9, 0xF0, 0xFF, 0xFF, 0xFF };
+        Check(HookDiagnostics::StubTarget(0x1000, forward) == std::uintptr_t{ 0x1015 } &&
+                  HookDiagnostics::StubTarget(0x1000, backward) == std::uintptr_t{ 0xFF5 },
+            "A relative jump is followed in both directions");
+        const std::array<std::uint8_t, 14> code{ 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xC3 };
+        Check(!HookDiagnostics::StubTarget(0x1000, code) && !HookDiagnostics::StubTarget(0x1000, {}),
+            "Ordinary code and an empty range are not stubs");
     }
 
     // INI switches: only clear words count, so a typo can neither enable nor silently pass as a value.
