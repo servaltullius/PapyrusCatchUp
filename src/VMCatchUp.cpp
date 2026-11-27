@@ -1285,18 +1285,18 @@ namespace
                                                                           std::span<const PatternByte>(retryDispatchPrefixAE);
 
             if (observeQueuedCalls &&
-                !ResolveUnique(attempt, attemptCode, queueFuncCallID.address(), queueCallPrefix, "tasklet queue call", sites.queueCall, chained, image)) {
+                !ResolveUnique(attempt, attemptCode, queueFuncCallID.address(), queueCallPrefix, "tasklet queue", sites.queueCall, chained, image)) {
                 return false;
             }
             if (!ResolveUnique(attempt, attemptCode, prepareArgsID.address(), preparePrefix, "argument setup", sites.prepare, chained, image) ||
                 !ResolveUnique(retry, retryCode, attempt, retryDispatchPrefix, "suspended retry", sites.retryDispatch, chained, image) ||
-                !ResolveUnique(resume, resumeCode, attempt, resumeCallPrefix, "tasklet resume call", sites.resumeCall, chained, image)) {
+                !ResolveUnique(resume, resumeCode, attempt, resumeCallPrefix, "tasklet resume", sites.resumeCall, chained, image)) {
                 return false;
             }
 
             if (!se) {
                 // AE 1.6.x inlines one direct AttemptFunctionCall into CodeTasklet::Run.
-                if (!ResolveUnique(tasklet, taskletCode, attempt, taskletCallPrefix, "tasklet call", sites.taskletCall, chained, image)) {
+                if (!ResolveUnique(tasklet, taskletCode, attempt, taskletCallPrefix, "tasklet direct", sites.taskletCall, chained, image)) {
                     return false;
                 }
             } else if (taskletCode.empty() || CallSiteFinder::FindCallsTo(tasklet, taskletCode, resume).size() != 1 ||
@@ -1321,7 +1321,7 @@ namespace
             }
             if (wanted == Mode::kAccelerate && observeQueuedCalls) {
                 originalQueueCall = trampoline.write_call<5>(sites.queueCall, QueueFromTasklet);
-                Record(sites.queueCall, "tasklet queue call");
+                Record(sites.queueCall, "tasklet queue");
                 queueCallReturn = sites.queueCall + 5;
             }
             if (wanted == Mode::kCarried) {
@@ -1334,10 +1334,10 @@ namespace
                 Record(sites.retryDispatch, "suspended retry");
                 if (sites.taskletCall != 0) {
                     originalTaskletCall = trampoline.write_call<5>(sites.taskletCall, TaskletCall);
-                    Record(sites.taskletCall, "tasklet call");
+                    Record(sites.taskletCall, "tasklet direct");
                 }
                 originalResumeCall = trampoline.write_call<5>(sites.resumeCall, ResumeCall);
-                Record(sites.resumeCall, "tasklet resume call");
+                Record(sites.resumeCall, "tasklet resume");
             }
             originalFirstPop = trampoline.write_call<5>(sites.firstPop, FirstPop);
             Record(sites.firstPop, "first queue pop");
