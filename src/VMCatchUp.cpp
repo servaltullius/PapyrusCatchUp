@@ -384,8 +384,9 @@ namespace
             0x41, 0xB1, 0x01, 0x4C, 0x8D, 0x44, 0x24, 0x50, 0x48, 0x8B, 0x51, 0x10, 0x48, 0x8B, 0x49, 0x18,
             0xE8
         };
-        // Test builds only (Settings::observeQueuedCalls). AttemptFunctionCall has three calls to
-        // QueueFuncCall (SE 98125 / AE 104848); this 10-byte prefix uniquely selects the tasklet
+        // Used when Settings::observeQueuedCalls is enabled (automatic for the skip rule's read-only
+        // overtake, and in test builds for SetHoldChangeCalls). AttemptFunctionCall has three calls
+        // to QueueFuncCall (SE 98125 / AE 104848); this 10-byte prefix uniquely selects the tasklet
         // queueing site where the resolved function sits at [rsp+0x50].
         constexpr std::array<PatternByte, 10> queueCallPrefix{
             0x4D, 0x8B, 0xC4, 0x48, 0x8B, 0xD3, 0x48, 0x8B, 0xCE, 0xE8
@@ -419,8 +420,8 @@ namespace
         REL::Relocation<AttemptFn*> originalTaskletCall;
         REL::Relocation<AttemptFn*> originalResumeCall;
         REL::Relocation<QueueFn*> originalQueueCall;
-        // Set when the queue call of AttemptFunctionCall is patched (test builds only): the address
-        // that call returns to, which tells its hook that AttemptFunctionCall is the caller.
+        // Set when the queue call of AttemptFunctionCall is patched (skip rule or test builds): the
+        // address that call returns to, which tells its hook that AttemptFunctionCall is the caller.
         std::uintptr_t queueCallReturn{};
 
         Mode mode{ Mode::kCarried };
@@ -502,9 +503,18 @@ namespace
         std::atomic_bool propertyReads{ true };
         // Test control; see VMCatchUp::SetHoldChangeCalls.
         std::atomic_bool holdChangeCalls{ false };
-        // Test builds with the queue call patched: scripts whose queued native call, not yet
-        // dispatched, is judged a change (or could not be judged). Guarded by `lock`.
+        // Queued-call hook (installed for the skip rule and for test builds' SetHoldChangeCalls):
+        // - pendingChangeCall: test control SetHoldChangeCalls (scripts whose queued call is a change).
+        // - pendingReadCall: whitelist for read-only overtake (scripts whose queued call was proven to
+        //   be a reviewed/helper/auto-property read native at QueueFuncCall). Anything not in this set
+        //   (state-changing calls, unverified calls, other queue paths, latent returns) never overtakes
+        //   a waiting call. Both guarded by `lock`.
+        // - hasPendingQueue: fast-path flag so normal frames above EngageBelowFPS pay zero lock cost in
+        //   DrainDispatch/RetryDispatch/DrainReturn/FrontState when both sets are empty.
         std::unordered_set<RE::VMStackID> pendingChangeCall;
+        std::unordered_set<RE::VMStackID> pendingReadCall;
+        std::atomic_bool hasPendingQueue{ false };
+        constexpr std::size_t maxPendingReadEntries = 4096;
         std::atomic<std::uint64_t> changeCallHolds{};
         // The skip rule; see VMCatchUp::SetSkipBlocked, its only writer.
         std::atomic_bool skipBlocked{ false };
@@ -523,9 +533,11 @@ namespace
 
         thread_local bool inExtraCycle{};
         thread_local bool blockedInCycle{};
-        // Skip rule: scripts whose waiting call this extra cycle moved behind the
-        // others. Reaching one of them again means the cycle has been through the whole queue.
+        // Skip rule: scripts whose waiting/non-read call this extra cycle moved behind the
+        // others. `movedBehind` preserves move order for RestoreQueueOrder; `movedBehindSet`
+        // keeps membership checks O(1) under funcQueueLock (pre-reserved outside that lock).
         thread_local std::vector<RE::VMStackID> movedBehind;
+        thread_local std::unordered_set<RE::VMStackID> movedBehindSet;
         thread_local unsigned dispatchDepth{};
         // Set while AttemptFunctionCall holds a reference to the function; the function object may
         // be released as soon as that call returns, so only the classification is kept.
@@ -716,6 +728,28 @@ namespace
             return read;
         }
 
+        // Implementation-verified read-only native (always uses IsReviewedRead regardless of test
+        // ReadRule::kNames, so the read-only overtake whitelist cannot be bypassed by name heuristics).
+        bool IsVerifiedReadNative(const Function* function)
+        {
+            if (!function || !function->GetIsNative()) {
+                return false;
+            }
+            const auto& name = function->GetName();
+            if (name.empty()) {
+                return false;
+            }
+            const auto& className = function->GetObjectTypeName();
+            const std::string_view classView = className.empty() ? "" : className.c_str();
+            return IsReviewedRead(function, classView, name.c_str());
+        }
+
+        // Caller holds lock. Keeps the lock-free fast-path flag in sync with both pending sets.
+        void SyncPendingQueueFlagLocked()
+        {
+            hasPendingQueue.store(!pendingReadCall.empty() || !pendingChangeCall.empty(), std::memory_order_release);
+        }
+
         bool ChangesState(const Function* function)
         {
             if (!function->GetIsNative()) {
@@ -833,11 +867,14 @@ namespace
             return AttemptFromTasklet(originalResumeCall.get(), vm, stack, tasklet, fromTasklet);
         }
 
-        // Test builds only: replaces the call that queues a tasklet's native call. Records whether
-        // that call is a change, for SetHoldChangeCalls.
+        // Replaces the call with which a tasklet queues a native call. Records whether that queued
+        // call is a verified read-only native (for read-only overtake under the skip rule) and, in
+        // test builds, whether it is a change (for SetHoldChangeCalls).
         std::uint64_t QueueFromTasklet(VirtualMachine* vm, Stack* stack, void* query)
         {
-            if (stack) {
+            const bool trackHold = holdChangeCalls.load(std::memory_order_relaxed);
+            const bool trackRead = skipBlocked.load(std::memory_order_relaxed) && Active();
+            if (stack && (trackHold || trackRead)) {
                 // The resolved function is read from AttemptFunctionCall's frame, which is only where
                 // this code expects it when AttemptFunctionCall itself is the caller. If another
                 // plugin's hook calls this one, the call counts as one that could not be judged.
@@ -846,13 +883,27 @@ namespace
                 if (*reinterpret_cast<const std::uintptr_t*>(returnSlot) == queueCallReturn) {
                     function = *reinterpret_cast<const Function* const*>(returnSlot + sizeof(std::uintptr_t) + resolvedFunctionOffset);
                 }
-                const bool change = !function || ChangesState(function);
+                const bool change = trackHold ? (!function || ChangesState(function)) : false;
+                const bool verifiedRead = trackRead && IsVerifiedReadNative(function);
                 const std::lock_guard guard(lock);
-                if (change) {
-                    pendingChangeCall.insert(stack->stackID);
-                } else {
-                    pendingChangeCall.erase(stack->stackID);
+                if (trackHold) {
+                    if (change) {
+                        pendingChangeCall.insert(stack->stackID);
+                    } else {
+                        pendingChangeCall.erase(stack->stackID);
+                    }
                 }
+                if (trackRead) {
+                    if (verifiedRead) {
+                        if (pendingReadCall.size() >= maxPendingReadEntries) {
+                            pendingReadCall.clear();
+                        }
+                        pendingReadCall.insert(stack->stackID);
+                    } else {
+                        pendingReadCall.erase(stack->stackID);
+                    }
+                }
+                SyncPendingQueueFlagLocked();
             }
             return originalQueueCall(vm, stack, query);
         }
@@ -877,8 +928,29 @@ namespace
             return NewThisFrame(stack->stackID) || changedThisFrame.contains(stack->stackID) || HeldCallLocked(stack->stackID);
         }
 
-        // Called for every message an extra cycle runs.
-        void CheckExtraCycleMessage(const Stack* stack)
+        // Caller holds lock. Builds the skip-cycle candidate for a queued message.
+        QueueOrder::SkipCandidate MakeSkipCandidateLocked(const Message& message)
+        {
+            const auto* stack = message.stack.get();
+            return {
+                .isCall = message.type == Message::Type::kCall,
+                .hasStack = stack != nullptr,
+                .mustWait = MustWaitLocked(stack),
+                .verifiedRead = stack != nullptr && pendingReadCall.contains(stack->stackID),
+            };
+        }
+
+        void RecordViolation(RE::VMStackID id, const char* what)
+        {
+            violations.fetch_add(1, std::memory_order_relaxed);
+            if (!disabled.exchange(true, std::memory_order_relaxed)) {
+                SKSE::log::warn("VM catch-up turned off: an extra cycle ran a {} of stack {} that the mode's rule holds for the next frame",
+                    what, id);
+            }
+        }
+
+        // Called for every message an extra cycle runs (`isCall` is true for kCall, false for kReturn).
+        void CheckExtraCycleMessage(const Stack* stack, bool isCall)
         {
             if (!inExtraCycle || !stack) {
                 return;
@@ -887,32 +959,41 @@ namespace
             bool violated = false;
             {
                 const std::lock_guard guard(lock);
-                violated = MustWaitLocked(stack);
                 if (mode == Mode::kCarried) {
+                    violated = MustWaitLocked(stack);
                     carried.erase(stack->stackID);  // its next call waits for the next frame
+                } else {
+                    const bool overtaking = skipBlocked.load(std::memory_order_relaxed) && !movedBehind.empty();
+                    const QueueOrder::SkipCandidate candidate{
+                        .isCall = isCall,
+                        .hasStack = true,
+                        .mustWait = MustWaitLocked(stack),
+                        .verifiedRead = pendingReadCall.contains(stack->stackID),
+                    };
+                    violated = !QueueOrder::MayRunInSkipCycle(candidate, overtaking);
                 }
             }
             if (!violated) {
                 return;
             }
-            violations.fetch_add(1, std::memory_order_relaxed);
             // The message the engine took is not the front that was judged, so the queue premise no
             // longer holds (for example another plugin working on the queue). This call cannot be
             // taken back; the pop hooks stop the cycle and no later frame starts one.
-            if (!disabled.exchange(true, std::memory_order_relaxed)) {
-                SKSE::log::warn("VM catch-up turned off: an extra cycle ran a call of stack {} that the mode's rule holds for the next frame",
-                    stack->stackID);
-            }
+            RecordViolation(stack->stackID, isCall ? "call" : "latent return");
         }
 
         std::uint64_t DispatchChecked(DispatchFn* original, VirtualMachine* vm, Stack* stack, const QueryPtr* query, bool flag)
         {
-            CheckExtraCycleMessage(stack);
-            if (queueCallReturn != 0 && stack) {
-                // Test builds: this script's queued call leaves the queue now. If it cannot run yet it
-                // moves to the suspended stacks, which only stock updates retry.
+            const bool overtaking = inExtraCycle && mode == Mode::kAccelerate &&
+                skipBlocked.load(std::memory_order_relaxed) && !movedBehind.empty();
+            CheckExtraCycleMessage(stack, true);
+            if (queueCallReturn != 0 && stack && hasPendingQueue.load(std::memory_order_acquire)) {
+                // This script's queued call leaves the queue now. Clear both trackers before calling
+                // the original so any re-queue inside it keeps its fresh classification.
                 const std::lock_guard guard(lock);
                 pendingChangeCall.erase(stack->stackID);
+                pendingReadCall.erase(stack->stackID);
+                SyncPendingQueueFlagLocked();
             }
             if (mode != Mode::kAccelerate || !Active()) {
                 return original(vm, stack, query, flag);
@@ -928,6 +1009,11 @@ namespace
             prepared = outer;
             // kNone means the call was re-queued before its function was prepared, so it did not run.
             if (id && observed == Prepared::kChange) {
+                if (overtaking && readRule.load(std::memory_order_relaxed) == VMCatchUp::ReadRule::kReviewed) {
+                    // The resolved function changed to a non-read between QueueFuncCall and PrepareArgs
+                    // (e.g. runtime rebinding): stop extra cycles for the rest of the session.
+                    RecordViolation(*id, "rebound non-read call");
+                }
                 MarkChanged(*id, census.load(std::memory_order_relaxed) ? &preparedBy : nullptr);
             }
             return result;
@@ -945,7 +1031,12 @@ namespace
 
         std::uint64_t DrainReturn(VirtualMachine* vm, Stack* stack, std::uint64_t a, std::uint64_t b)
         {
-            CheckExtraCycleMessage(stack);
+            CheckExtraCycleMessage(stack, false);
+            if (queueCallReturn != 0 && stack && hasPendingQueue.load(std::memory_order_acquire)) {
+                const std::lock_guard guard(lock);
+                pendingReadCall.erase(stack->stackID);
+                SyncPendingQueueFlagLocked();
+            }
             return originalDrainReturn(vm, stack, a, b);
         }
 
@@ -976,12 +1067,12 @@ namespace
 
         // Caller holds lock. `stack` is the script of a call that was found to wait: counts why, for
         // the test controls. One count per check that ended so (per call moved, with the skip rule).
-        void CountBlockedLocked(const Stack* stack)
+        void CountBlockedLocked(const Stack* stack, bool overtakeRestricted = false)
         {
             if (mode != Mode::kAccelerate) {
                 return;
             }
-            if (stack && !NewThisFrame(stack->stackID) && !changedThisFrame.contains(stack->stackID)) {
+            if (!overtakeRestricted && stack && !NewThisFrame(stack->stackID) && !changedThisFrame.contains(stack->stackID)) {
                 // Held by the test control alone: the call itself is a change.
                 changeCallHolds.fetch_add(1, std::memory_order_relaxed);
             }
@@ -989,7 +1080,9 @@ namespace
                 return;
             }
             std::string reason;
-            if (!stack) {
+            if (overtakeRestricted) {
+                reason = "(queued non-read call cannot overtake)";
+            } else if (!stack) {
                 reason = "(message without a stack)";
             } else if (NewThisFrame(stack->stackID)) {
                 reason = "(script started this frame)";
@@ -1021,6 +1114,11 @@ namespace
         {
             const auto* front = PeekFront(vm);
             if (!front) {
+                if (queueCallReturn != 0 && hasPendingQueue.load(std::memory_order_acquire)) {
+                    const std::lock_guard guard(lock);
+                    pendingReadCall.clear();
+                    SyncPendingQueueFlagLocked();
+                }
                 return Front::kEmpty;
             }
             const std::lock_guard guard(lock);
@@ -1057,7 +1155,7 @@ namespace
 
         bool WasMovedBehind(RE::VMStackID id)
         {
-            return std::ranges::find(movedBehind, id) != movedBehind.end();
+            return movedBehindSet.contains(id);
         }
 
         // Skip rule. Takes the front message, which must wait, and queues it again
@@ -1088,14 +1186,17 @@ namespace
                 return false;
             }
             movedBehind.push_back(id);
+            movedBehindSet.insert(id);
             frontSkips.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
 
-        // Skip rule: instead of ending the extra cycle at a call that must wait,
-        // move that call behind the others and go on. A call is moved once per cycle, and the cycle
-        // is over for the queue when the front is a call it already moved or a message without a
-        // script. RestoreQueueOrder puts the queue in order again afterwards.
+        // Skip rule (read-only overtake): while no waiting call has been moved behind yet, the
+        // front runs under the normal accelerate rule in stock order. Once a waiting call is moved
+        // behind, only verified read-only native kCalls may overtake it; state-changing calls,
+        // unverified calls and latent returns (kReturn) are moved behind too so their relative order
+        // with the waiting call is preserved. RestoreQueueOrder puts all moved calls back in front
+        // afterwards.
         //
         // A moved call goes to the end of the linked queue, in front of the overflow array. A cycle
         // therefore reaches the calls of the linked queue only, at most the 1,024 its node pool holds
@@ -1112,15 +1213,17 @@ namespace
                 if (!stack || WasMovedBehind(stack->stackID)) {
                     return false;  // a message that cannot be identified, or once around the queue
                 }
-                bool wait = false;
+                const bool overtaking = !movedBehind.empty();
+                bool mayRun = false;
                 {
                     const std::lock_guard guard(lock);
-                    wait = MustWaitLocked(stack);
-                    if (wait) {
-                        CountBlockedLocked(stack);
+                    const auto candidate = MakeSkipCandidateLocked(*front);
+                    mayRun = QueueOrder::MayRunInSkipCycle(candidate, overtaking);
+                    if (!mayRun) {
+                        CountBlockedLocked(stack, overtaking && !candidate.mustWait);
                     }
                 }
-                if (!wait) {
+                if (mayRun) {
                     return original(vm, out);
                 }
                 if (!MoveFrontBehind(original, vm, out, stack->stackID)) {
@@ -1207,6 +1310,7 @@ namespace
                 orderRebuilds.fetch_add(1, std::memory_order_relaxed);
             }
             movedBehind.clear();
+            movedBehindSet.clear();
         }
 
         bool PopChecked(PopFn* original, VirtualMachine* vm, Message* out)
@@ -1228,10 +1332,10 @@ namespace
             return original(vm, out);
         }
 
-        // Skip rule: whether a call may run that an extra cycle can get to, which
-        // is what PopSkippingBlocked reaches: the calls of the linked queue up to a message without a
-        // script, or, when the linked queue is empty, only the overflow entry the next pop takes
-        // (moved, it becomes the linked queue's only call and the cycle ends at it).
+        // Skip rule (read-only overtake): whether a call may run that an extra cycle can get to,
+        // matching PopSkippingBlocked exactly: the front under the normal rule, and any later call
+        // of the linked queue (up to a message without a script) only if it is a verified read-only
+        // native kCall. When the linked queue is empty, only the overflow entry the next pop takes.
         // Caller holds funcQueueLock.
         Front AnyState(VirtualMachine* vm)
         {
@@ -1239,18 +1343,25 @@ namespace
             if (!vm->funcMsgQueue.head) {
                 const auto count = vm->overflowFuncMsgs.size();
                 if (count == 0) {
+                    if (!pendingReadCall.empty()) {
+                        pendingReadCall.clear();
+                        SyncPendingQueueFlagLocked();
+                    }
                     return Front::kEmpty;
                 }
-                return MustWaitLocked(vm->overflowFuncMsgs[count - 1].stack.get()) ? Front::kMustWait : Front::kMayRun;
+                const auto candidate = MakeSkipCandidateLocked(vm->overflowFuncMsgs[count - 1]);
+                return QueueOrder::MayRunInSkipCycle(candidate, false) ? Front::kMayRun : Front::kMustWait;
             }
+            bool first = true;
             for (const auto* node = vm->funcMsgQueue.head; node; node = node->next) {
-                const auto* stack = reinterpret_cast<const Message*>(node->elem)->stack.get();
-                if (!stack) {
+                const auto& message = *reinterpret_cast<const Message*>(node->elem);
+                if (!message.stack.get()) {
                     break;
                 }
-                if (!MustWaitLocked(stack)) {
+                if (QueueOrder::MayRunInSkipCycle(MakeSkipCandidateLocked(message), !first)) {
                     return Front::kMayRun;
                 }
+                first = false;
             }
             return Front::kMustWait;
         }
@@ -1279,6 +1390,10 @@ namespace
                 carried.clear();
                 changedThisFrame.clear();
                 markedBy.clear();
+                if (!collect && !pendingReadCall.empty()) {
+                    pendingReadCall.clear();
+                    SyncPendingQueueFlagLocked();
+                }
                 frameFirstStack.store(next, std::memory_order_release);
             }
             frameActive.store(collect, std::memory_order_release);
@@ -1291,6 +1406,8 @@ namespace
             changedThisFrame.clear();
             markedBy.clear();
             pendingChangeCall.clear();
+            pendingReadCall.clear();
+            SyncPendingQueueFlagLocked();
         }
 
         struct JobSites
@@ -1862,9 +1979,13 @@ namespace
             Chain::inExtraCycle = true;
             Chain::blockedInCycle = false;
             Chain::movedBehind.clear();
-            // Per thread, and here rather than under funcQueueLock, where the skip rule fills it.
+            Chain::movedBehindSet.clear();
+            // Per thread, and here rather than under funcQueueLock, where the skip rule fills them.
             if (Chain::movedBehind.capacity() < Chain::rebuildCapacity) {
                 Chain::movedBehind.reserve(Chain::rebuildCapacity);
+            }
+            if (Chain::movedBehindSet.bucket_count() < Chain::rebuildCapacity) {
+                Chain::movedBehindSet.reserve(Chain::rebuildCapacity);
             }
             vm->Update(budget);
             Chain::inExtraCycle = false;
@@ -1982,7 +2103,11 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
         return false;
     }
     // Extra cycles are only installed together with the queue hooks that enforce the mode's rule.
-    const auto sanitized = Sanitize(requested);
+    auto sanitized = Sanitize(requested);
+    const bool skipOn = sanitized.mode == Mode::kAccelerate && Chain::skipBlocked.load(std::memory_order_relaxed);
+    if (skipOn) {
+        sanitized.observeQueuedCalls = true;
+    }
     std::vector<Chain::ChainedSite> chained;
     Chain::ResolvedSites sites{};
     if (!Chain::Verify(sanitized.mode, sanitized.observeQueuedCalls, sites, chained)) {
@@ -2022,7 +2147,7 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
     SKSE::log::info("Installed VM catch-up on Skyrim {}: mode={}, below {:.0f} FPS, target={:.0f} Hz, max {} extra cycles and {:.2f} ms per frame, skip waiting calls={}",
         REL::Module::get().version().string(), settings.mode == Mode::kAccelerate ? "accelerate" : "carried",
         std::min(settings.engageHz, settings.targetHz), settings.targetHz, settings.maxPasses, settings.maxExtraMS,
-        settings.mode == Mode::kAccelerate && Chain::skipBlocked.load(std::memory_order_relaxed));
+        skipOn ? "true (read-only overtake)" : "false");
     for (const auto& site : chained) {
         SKSE::log::info("VM catch-up: {} call was already hooked by {}; calls are passed through to it", site.name, site.owner);
     }
@@ -2083,6 +2208,13 @@ void VMCatchUp::SetPropertyReads(bool enabled)
 
 void VMCatchUp::SetSkipBlocked(bool enabled)
 {
+    if (enabled) {
+        const std::lock_guard guard(stateLock);
+        if (installed && settings.mode == Mode::kAccelerate && Chain::queueCallReturn == 0) {
+            SKSE::log::warn("VM catch-up: SetSkipBlocked(true) called after Install without observeQueuedCalls; "
+                            "read-only overtake will not classify queued calls");
+        }
+    }
     Chain::skipBlocked.store(enabled, std::memory_order_relaxed);
 }
 

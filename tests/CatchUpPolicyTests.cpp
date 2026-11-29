@@ -92,6 +92,65 @@ namespace
         return restored;
     }
 
+    struct SafeSkipItem
+    {
+        int key{};
+        QueueOrder::SkipCandidate candidate{};
+    };
+
+    struct SafeSkipResult
+    {
+        bool anyMayRun{};
+        std::vector<int> ran;
+        std::vector<int> restored;
+    };
+
+    // Mirrors AnyState + PopSkippingBlocked + RestoreQueueOrder with QueueOrder::MayRunInSkipCycle.
+    SafeSkipResult SafeSkipCycle(std::vector<SafeSkipItem> queue, unsigned budget,
+        const std::vector<std::pair<unsigned, SafeSkipItem>>& arrivals = {})
+    {
+        SafeSkipResult result{};
+        for (std::size_t i = 0; i < queue.size(); ++i) {
+            if (!queue[i].candidate.hasStack) {
+                break;
+            }
+            if (QueueOrder::MayRunInSkipCycle(queue[i].candidate, i > 0)) {
+                result.anyMayRun = true;
+                break;
+            }
+        }
+        std::vector<int> moved;
+        while (result.ran.size() < budget && !queue.empty()) {
+            const auto front = queue.front();
+            if (!front.candidate.hasStack || std::ranges::find(moved, front.key) != moved.end()) {
+                break;
+            }
+            const bool overtaking = !moved.empty();
+            if (!QueueOrder::MayRunInSkipCycle(front.candidate, overtaking)) {
+                queue.erase(queue.begin());
+                queue.push_back(front);
+                moved.push_back(front.key);
+                continue;
+            }
+            queue.erase(queue.begin());
+            result.ran.push_back(front.key);
+            for (const auto& [after, item] : arrivals) {
+                if (after == result.ran.size()) {
+                    queue.push_back(item);
+                }
+            }
+        }
+        std::vector<int> keys;
+        keys.reserve(queue.size());
+        for (const auto& item : queue) {
+            keys.push_back(item.key);
+        }
+        for (const auto index : QueueOrder::Restored<int>(keys, moved)) {
+            result.restored.push_back(keys[index]);
+        }
+        return result;
+    }
+
     // The frame sequence of the VM job hook: the hooks collect during a frame only when the previous
     // frame ended engaged, and a closed gate resets everything. Every allowed cycle finds work.
     struct HookFrames
@@ -513,6 +572,62 @@ int main()
         Check(into.empty(), "The buffer form empties its output for an empty queue");
     }
 
+    // Read-only overtake (Safe Skip): front calls run in stock order under accelerate; once a
+    // waiting call is moved behind, only verified read-only kCalls may overtake it. State-changing
+    // calls, unverified calls and latent returns (kReturn) keep their order behind the waiting call.
+    {
+        constexpr QueueOrder::SkipCandidate waiting{ true, true, true, false };
+        constexpr QueueOrder::SkipCandidate waitingRead{ true, true, true, true };
+        constexpr QueueOrder::SkipCandidate changeCall{ true, true, false, false };
+        constexpr QueueOrder::SkipCandidate verifiedRead{ true, true, false, true };
+        constexpr QueueOrder::SkipCandidate latentReturn{ false, true, false, false };
+        constexpr QueueOrder::SkipCandidate latentReturnMarked{ false, true, false, true };
+        constexpr QueueOrder::SkipCandidate noStack{ true, false, false, true };
+
+        Check(!QueueOrder::MayRunInSkipCycle(waiting, false) && !QueueOrder::MayRunInSkipCycle(waitingRead, false) &&
+                  !QueueOrder::MayRunInSkipCycle(noStack, false) && !QueueOrder::MayRunInSkipCycle(noStack, true),
+            "Waiting calls and stackless messages never run, front or overtaking");
+        Check(QueueOrder::MayRunInSkipCycle(changeCall, false) && QueueOrder::MayRunInSkipCycle(latentReturn, false) &&
+                  QueueOrder::MayRunInSkipCycle(verifiedRead, false),
+            "At the queue front (no overtake yet), any non-waiting call or return runs in stock order");
+        Check(QueueOrder::MayRunInSkipCycle(verifiedRead, true),
+            "Only a verified read-only kCall may overtake a waiting call");
+        Check(!QueueOrder::MayRunInSkipCycle(changeCall, true) && !QueueOrder::MayRunInSkipCycle(latentReturn, true) &&
+                  !QueueOrder::MayRunInSkipCycle(latentReturnMarked, true) && !QueueOrder::MayRunInSkipCycle(waitingRead, true),
+            "State-changing calls, unverified calls, latent returns and waiting calls never overtake");
+
+        const auto stopAtNoStack = SafeSkipCycle({ { 1, waiting }, { 2, noStack }, { 3, verifiedRead } }, 10);
+        Check(!stopAtNoStack.anyMayRun && stopAtNoStack.ran.empty() && stopAtNoStack.restored == Queue{ 1, 2, 3 },
+            "AnyState and PopSkippingBlocked both stop before a stackless message and never reach reads behind it");
+
+        const auto changeBlocked = SafeSkipCycle({ { 1, waiting }, { 2, changeCall }, { 3, verifiedRead } }, 10);
+        Check(changeBlocked.anyMayRun && changeBlocked.ran == Queue{ 3 } && changeBlocked.restored == Queue{ 1, 2 },
+            "A verified read overtakes waiting+change calls while the change call stays behind the waiting call");
+
+        const auto returnBlocked = SafeSkipCycle({ { 1, waiting }, { 2, latentReturn }, { 3, verifiedRead } }, 10);
+        Check(returnBlocked.anyMayRun && returnBlocked.ran == Queue{ 3 } && returnBlocked.restored == Queue{ 1, 2 },
+            "A latent return does not overtake a waiting call");
+
+        const auto mixed = SafeSkipCycle(
+            { { 1, changeCall }, { 2, waiting }, { 3, changeCall }, { 4, verifiedRead }, { 5, latentReturn }, { 6, verifiedRead } }, 10);
+        Check(mixed.anyMayRun && mixed.ran == Queue{ 1, 4, 6 } && mixed.restored == Queue{ 2, 3, 5 },
+            "Front change call runs in stock order; after a waiting call only verified reads overtake and all others keep order");
+
+        const auto noneCanRun = SafeSkipCycle({ { 1, waiting }, { 2, changeCall }, { 3, latentReturn } }, 10);
+        Check(!noneCanRun.anyMayRun && noneCanRun.ran.empty() && noneCanRun.restored == Queue{ 1, 2, 3 },
+            "AnyState agrees with PopSkippingBlocked when no verified read sits behind a waiting call");
+
+        const auto withArrival = SafeSkipCycle({ { 1, waiting }, { 2, changeCall }, { 3, verifiedRead } }, 10,
+            { { 1, { 9, changeCall } } });
+        Check(withArrival.ran == Queue{ 3 } && withArrival.restored == Queue{ 1, 2, 9 },
+            "A call queued during read-only overtake stands behind all skipped waiting and change calls");
+
+        const auto budgetCut = SafeSkipCycle(
+            { { 1, waiting }, { 2, changeCall }, { 3, verifiedRead }, { 4, changeCall }, { 5, verifiedRead } }, 1);
+        Check(budgetCut.ran == Queue{ 3 } && budgetCut.restored == Queue{ 1, 2, 4, 5 },
+            "Budget exhaustion restores moved waiting+change calls ahead of unreached calls in original order");
+    }
+
     // Log text for hook sites: hex dumps and the stubs a redirected call leads to.
     {
         const std::array<std::uint8_t, 5> bytes{ 0x48, 0x8B, 0xCE, 0xE8, 0x0A };
@@ -735,6 +850,13 @@ int main()
         const auto disambigB = CallSiteFinder::FindUniqueCall(base, code, targetB, prefixB, image);
         Check(disambigB && disambigB->callOffset == 40 && !disambigB->chained,
             "Prefix must disambiguate repeated E8 calls to the same callee");
+        // Another plugin hooks only the prefixed call (+40) while the unprefixed call (+20) to
+        // targetB remains stock: FindUniqueCall must still recover +40 as chained.
+        putCall(40, trampolineTarget);
+        const auto chainedPrefixedB = CallSiteFinder::FindUniqueCall(base, code, targetB, prefixB, image);
+        Check(chainedPrefixedB && chainedPrefixedB->callOffset == 40 && chainedPrefixedB->chained,
+            "FindUniqueCall must chain a hooked prefixed site even when other unprefixed calls to the same target remain");
+        putCall(40, targetB);
 
         // A prefix is required wherever one is given: the only call to targetA does not count when
         // the instructions before it differ.

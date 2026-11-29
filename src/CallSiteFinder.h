@@ -112,9 +112,9 @@ namespace CallSiteFinder
     // - Without a prefix: exactly one call to `targetAddress`, else nothing.
     // - With a prefix: exactly one call to `targetAddress` that carries the prefix; a call without
     //   it is not accepted even when it is the only one (`chained = false`).
-    // - With a prefix and no call to `targetAddress`: a unique match of the prefix (which must end
-    //   with 0xE8) whose call leads outside `image`, a site another plugin already hooked
-    //   (`chained = true`).
+    // - With a prefix and no stock call to `targetAddress` carrying that prefix: a unique match of
+    //   the prefix (which must end with 0xE8) whose call leads outside `image`, a site another
+    //   plugin already hooked (`chained = true`).
     inline std::optional<Match> FindUniqueCall(std::uintptr_t baseAddress, std::span<const std::uint8_t> code,
         std::uintptr_t targetAddress, std::span<const std::int16_t> prefixEndingInE8, Bounds image)
     {
@@ -132,9 +132,11 @@ namespace CallSiteFinder
             if (filtered.size() == 1) {
                 return Match{ filtered[0], false };
             }
-            return std::nullopt;
+            if (!filtered.empty()) {
+                return std::nullopt;
+            }
         }
-        if (hits.empty() && !prefixEndingInE8.empty() && prefixEndingInE8.back() == 0xE8) {
+        if (prefixEndingInE8.back() == 0xE8) {
             const auto patternHits = FindPattern(code, prefixEndingInE8);
             if (patternHits.size() == 1) {
                 const std::size_t callOffset = patternHits[0] + prefixEndingInE8.size() - 1;

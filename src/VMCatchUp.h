@@ -26,9 +26,10 @@ namespace VMCatchUp
         unsigned maxPasses{ 4 };
         double maxExtraMS{ 2.0 };
         unsigned logIntervalSeconds{ 60 };
-        // Test builds only (accelerate): also patches the call with which a tasklet queues a native
-        // call (AttemptFunctionCall +0x633), so that SetHoldChangeCalls can judge a queued call
-        // before it runs. The release plugin leaves this false and installs no such hook.
+        // In accelerate mode, also patches the call with which a tasklet queues a native call
+        // (AttemptFunctionCall +0x633), so that queued calls can be classified before they run.
+        // Install enables this automatically when the skip rule (SetSkipBlocked) is on; test builds
+        // also set it directly for SetHoldChangeCalls or runtime toggling of SetSkipBlocked.
         bool observeQueuedCalls{ false };
     };
 
@@ -64,8 +65,9 @@ namespace VMCatchUp
         // Test control SetHoldChangeCalls: checks that held a call only because the call itself is a
         // change (its script was neither new nor marked this frame).
         std::uint64_t changeCallHolds;
-        // Skip rule (SetSkipBlocked): waiting calls an extra cycle moved behind the others so
-        // that calls behind them could run. Putting the queue in order afterwards is not counted.
+        // Skip rule (SetSkipBlocked): queued messages an extra cycle moved behind the others so
+        // that verified read calls behind them could run (both waiting calls and non-read/latent
+        // messages kept behind them to preserve relative order). Restoration is not counted.
         std::uint64_t frontSkips;
         // Skip rule: extra cycles after which the linked queue was rebuilt, because the calls the
         // cycle moved behind were not its front in the order they were moved.
@@ -126,14 +128,15 @@ namespace VMCatchUp
     // is judged a change is itself kept out of the extra cycles, not only the call that follows it.
     // Default false.
     void SetHoldChangeCalls(bool enabled);
-    // The skip rule (accelerate): with true, an extra cycle does not end at a call that must wait.
-    // It moves that call behind the others and runs the calls of the linked queue that may run,
-    // wherever they stand in it. After the cycle the calls that had to wait are at the front again,
-    // in the order they had, ahead of the calls the cycle did not reach and of calls that were
-    // queued while it ran. This gives up the rule that the front of the queue is never skipped: a
-    // call can now run before a call of another script that was queued earlier. Default false and
-    // without effect outside accelerate. The release plugin calls this once, before Install, when
-    // [VMCatchUp] SkipWaitingCalls is set; test builds call it to switch the rule between trials.
+    // The skip rule (accelerate, read-only overtake): while no waiting call has been skipped in the
+    // current cycle, the queue front runs under the normal accelerate rule in stock order. Once a
+    // waiting call is moved behind, only verified read-only native calls (kCall classified at
+    // QueueFuncCall) may overtake it; state-changing calls, unverified calls and latent returns
+    // (kReturn) are moved behind too so their relative order with the waiting call is preserved.
+    // After the cycle all moved calls are restored at the front in their original order, ahead of
+    // unreached and newly queued calls. Default false and without effect outside accelerate. The
+    // release plugin calls this once, before Install, when [VMCatchUp] SkipWaitingCalls is set
+    // (Install enables observeQueuedCalls automatically); test builds call it between trials.
     void SetSkipBlocked(bool enabled);
 
     // Test control: counts the functions that report GetIsNative() and run while it is on, by class

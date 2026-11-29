@@ -337,7 +337,7 @@ namespace
             settings.mode = name == "accelerate" ? VMCatchUp::Mode::kAccelerate : VMCatchUp::Mode::kCarried;
         }
         settings.logIntervalSeconds = 0;
-        settings.observeQueuedCalls = compareCatchUpHoldCalls;
+        settings.observeQueuedCalls = compareCatchUpHoldCalls || compareCatchUpSkipFront || skipBlockedWholeRun;
         settings = VMCatchUp::Sanitize(settings);
         installedTargetHz = settings.targetHz;
         installedAccelerate = settings.mode == VMCatchUp::Mode::kAccelerate;

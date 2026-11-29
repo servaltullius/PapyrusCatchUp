@@ -11,6 +11,28 @@
 // checked without the game.
 namespace QueueOrder
 {
+    struct SkipCandidate
+    {
+        bool isCall{};
+        bool hasStack{};
+        bool mustWait{};
+        bool verifiedRead{};
+    };
+
+    // Whether the message now at the front of the native-call queue may run during a skip-rule
+    // extra cycle. While no waiting call has been moved behind yet (`overtaking == false`), the
+    // front runs in stock order under the normal accelerate rule. Once at least one waiting call
+    // has been skipped (`overtaking == true`), only a verified read-only native call (`isCall` and
+    // `verifiedRead`) may overtake it; state-changing calls, unverified calls and latent returns
+    // stay behind the skipped calls in their original relative order.
+    [[nodiscard]] constexpr bool MayRunInSkipCycle(SkipCandidate candidate, bool overtaking) noexcept
+    {
+        if (!candidate.hasStack || candidate.mustWait) {
+            return false;
+        }
+        return !overtaking || (candidate.isCall && candidate.verifiedRead);
+    }
+
     // `queued`: the calls as they stand in the queue after the cycle, by key. `moved`: the calls the
     // cycle moved behind, in the order it moved them, which is the order they had among themselves.
     // Returns indices into `queued`: first the moved calls in that order, then every other call as

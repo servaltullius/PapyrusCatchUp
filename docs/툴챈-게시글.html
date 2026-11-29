@@ -1,7 +1,7 @@
 <div style="max-width:720px;margin:0 auto;background:#eef1f2;color:#1c2226;padding:32px 22px;font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo',sans-serif;font-size:15px;line-height:1.8;word-break:keep-all;">
 
-<p style="margin:0 0 14px 0;"><span style="display:inline-block;border:1px solid #9a6326;color:#9a6326;border-radius:999px;padding:2px 12px;font-size:13px;">● 실험판 테스트 · SE 1.5.97 &amp; AE 1.6.640~1.6.1179 단일 DLL</span></p>
-<p style="margin:0;font-family:'Gowun Batang','바탕',Batang,serif;font-size:32px;font-weight:bold;line-height:1.3;">Papyrus Catch-Up v0.3.1</p>
+<p style="margin:0 0 14px 0;"><span style="display:inline-block;border:1px solid #9a6326;color:#9a6326;border-radius:999px;padding:2px 12px;font-size:13px;">● 실험판 테스트 · SE 1.5.97 &amp; AE 1.6.640~1.6.1179 / 1.7.104 단일 DLL</span></p>
+<p style="margin:0;font-family:'Gowun Batang','바탕',Batang,serif;font-size:32px;font-weight:bold;line-height:1.3;">Papyrus Catch-Up v0.3.2</p>
 <p style="margin:4px 0 18px 0;font-family:Consolas,monospace;font-size:13px;letter-spacing:1px;color:#56636b;">낮은 FPS에서의 스카이림 스크립트 밀림(스크립트 랙) 완화 SKSE 플러그인</p>
 
 <div style="background:#ffffff;border-left:4px solid #9a6326;padding:14px 18px;margin:0 0 24px 0;">
@@ -9,10 +9,21 @@
 <p style="margin:0;">무거운 장소나 전투에서 <b>엔진 FPS가 50 아래로 떨어질 때 스크립트 반응이 한 박자씩 늦어지는 현상(스크립트 랙)</b>을 줄이는 모드입니다. 엔진 FPS가 50 이상일 때는 개입하지 않고 순정 그대로 돕니다. (DLSS·FSR·Lossless Scaling 프레임 생성을 쓰시는 분은 화면 표시 FPS가 아니라 <b>엔진 원본 FPS</b> 기준입니다.)</p>
 </div>
 
+<div style="background:#ffffff;border:1px solid #9a6326;padding:18px 20px;margin:0 0 24px 0;">
+<p style="margin:0 0 8px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#9a6326;">v0.3.2 주요 변경점 (v0.3.1 대비)</p>
+<ul style="margin:0;padding-left:20px;">
+<li style="margin:0 0 6px 0;"><b>지나치기(<span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=true</span>)를 "읽기 전용 추월"로 근본 개편:</b> v0.3.1 테스트 중 <span style="font-family:Consolas,monospace;font-size:13px;">Papyrus Tweaks NG</span>의 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=true</span>와 함께 쓸 때 적 처치 시 캐릭터가 1~2초 굳는 현상이 제보되었고, <span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=false</span>로 끄면 사라지는 것이 확인되었습니다. 원인은 대기열 추월 시 상태 변경 호출과 latent 반환(<span style="font-family:Consolas,monospace;font-size:13px;">kReturn</span>)까지 앞선 대기 호출을 추월할 수 있던 구조였습니다. v0.3.2부터는 <b>대기열 맨 앞은 순정 순서 그대로 실행하되, 막힌 호출을 건너뛰어 추월할 때는 대기열 진입 시점에 확인된 읽기 전용 네이티브(<span style="font-family:Consolas,monospace;font-size:13px;">kCall</span>)만 허용</b>합니다. 대기열의 상태 변경 호출과 latent 반환은 추월하지 않고 원래 상대 순서를 유지합니다.</li>
+<li style="margin:0 0 6px 0;"><b>단발 긴 프레임 오개입 제거:</b> 60 FPS 중 순간 스터터링 1회나 로딩 직후 첫 프레임 때문에 약 2.5초간 불필요하게 개입하던 문제를 고쳤습니다(프레임 간격 상한 및 시작 평균 여유 적용).</li>
+<li style="margin:0 0 6px 0;"><b>AE 1.6.1170용 SKSE 2.2.6 지원 추가:</b> 기존 SKSE 2.2.8뿐 아니라 2.2.6에서도 SKSE 읽기 14종과 <span style="font-family:Consolas,monospace;font-size:13px;">StringUtil</span>을 읽기로 인정합니다(공식 소스 대조 완료, 2.2.6 인게임 실행은 미확인).</li>
+<li style="margin:0 0 6px 0;"><b>AE 1.7.104 지원 추가:</b> Address Library V5(60 ID) 및 실행 파일 대조, 순정 스팀 설치본의 메인 메뉴 훅 설치까지 확인했습니다(게임플레이는 미확인, 1.7.104 밖의 1.7.x는 계속 로드 거절).</li>
+<li style="margin:0;"><b>진단·내부 안정화:</b> 선행 훅을 건 플러그인의 DLL 이름 표기, <span style="font-family:Consolas,monospace;font-size:13px;">below_engage</span> 카운터, 게임플레이 시간 기준 보고 주기(로드 직후 1프레임짜리 보고 줄 제거), 락 하 무할당 큐 복원 및 <span style="font-family:Consolas,monospace;font-size:13px;">O(1)</span> 회전 탐색, 50 FPS 이상 평상시 락 비용 0 유지.</li>
+</ul>
+</div>
+
 <div style="background:#f8fafa;border:1px solid #c9d2d6;padding:20px 22px;margin:0 0 24px 0;">
 <p style="margin:0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">왜 50 FPS 아래에서 스크립트가 밀리나요?</p>
 <p style="margin:10px 0 8px 0;">스카이림의 파피루스(Papyrus) 스크립트가 게임 상태를 조회하거나 부르는 많은 네이티브 함수는 작업 스레드에서 바로 실행되지 못하고 대기열을 거쳐 <b>다음 프레임의 VM 업데이트</b>에서 처리됩니다. 그래서 이런 호출이 10번 이어지는 스크립트는 60 FPS에서 0.17초 걸리던 일이 30 FPS에서는 0.33초, 20 FPS에서는 0.5초로 프레임에 정비례해 늦어집니다.</p>
-<p style="margin:0;"><b>Papyrus Catch-Up</b>은 최근 0.5초 평균 엔진 FPS가 50 아래로 내려갔을 때만, 엔진의 <span style="font-family:Consolas,monospace;font-size:13.5px;">VM update</span> 작업 안에서 순정 VM 순환을 같은 프레임에 추가로 실행해 밀린 호출을 따라잡습니다. 이때 구현을 직접 디스어셈블해 부수 효과가 없음을 확인한 읽기 함수(게임 30종 + SKSE 2.2.8 14종), 자동 프로퍼티 읽기, 산술·문자열 도우미만 같은 프레임 연쇄를 허용하고, 상태를 바꾸는 호출 뒤에는 순정처럼 다음 프레임을 기다립니다.</p>
+<p style="margin:0;"><b>Papyrus Catch-Up</b>은 최근 0.5초 평균 엔진 FPS가 50 아래로 내려갔을 때만, 엔진의 <span style="font-family:Consolas,monospace;font-size:13.5px;">VM update</span> 작업 안에서 순정 VM 순환을 같은 프레임에 추가로 실행해 밀린 호출을 따라잡습니다. 이때 구현을 직접 확인해 부수 효과가 없는 읽기 함수(게임 30종 + AE 1.6.1170의 SKSE 2.2.6/2.2.8 14종), 자동 프로퍼티 읽기, 산술·문자열 도우미만 같은 프레임 연쇄와 대기열 추월을 허용하고, 상태를 바꾸는 호출 뒤에는 순정처럼 다음 프레임을 기다립니다.</p>
 </div>
 
 <div style="background:#f8fafa;border:1px solid #c9d2d6;padding:20px 22px;margin:0 0 24px 0;">
@@ -25,7 +36,7 @@
 <p style="margin:10px 0 0 0;color:#56636b;font-size:14px;">엔진 FPS가 거의 항상 55~60 이상 유지되는 고사양 환경에서는 개입할 일이 거의 없어 체감이 작거나 없습니다.</p>
 </div>
 
-<p style="margin:0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">지금까지 잰 숫자</p>
+<p style="margin:0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">지금까지 잰 숫자 (참고치)</p>
 <p style="margin:4px 0 12px 0;font-family:'Gowun Batang','바탕',Batang,serif;font-size:20px;font-weight:bold;color:#1c2226;">같은 세이브·같은 장면에서의 끔 / 켬 비교</p>
 <table style="border-collapse:collapse;width:100%;margin:0 0 8px 0;font-size:14px;background:#ffffff;">
 <tr>
@@ -35,35 +46,36 @@
 <th style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;background:#f8fafa;font-weight:bold;">같은 프레임 실행 비율</th>
 </tr>
 <tr>
-<td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;"><b>30 FPS</b> · 목표 60</td>
+<td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;"><b>30 FPS</b> · 목표 60 (구 지나치기)</td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">1.34초 → <b>0.36초 (−73%)</b><br>2.00초 → <b>0.77초 (−62%)</b></td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">36.2 ms → <b>23.6 ms (−35%)</b></td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">9% → <b>36%</b></td>
 </tr>
 <tr>
-<td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;"><b>42 FPS</b> · 목표 84</td>
+<td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;"><b>42 FPS</b> · 목표 84 (구 지나치기)</td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">277 ms → <b>202 ms (−27%)</b></td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">23.1 ms → <b>14.7 ms (−36%)</b></td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;">9.4% → <b>36.3%</b></td>
 </tr>
 </table>
-<p style="margin:0 0 24px 0;color:#56636b;font-size:14px;">약 4,250 플러그인 환경(Save93 장비 변경 장면, 기본 설정 <span style="font-family:Consolas,monospace;font-size:13px;">accelerate</span> + <span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=true</span>)의 같은 실행 안 A/B 비교 결과입니다. 퀘스트 시험(<span style="font-family:Consolas,monospace;font-size:13px;">Alduin's Wall</span> 여관 장면 본 실행 30회 + 진행 중 저장·재로드 12회)에서 끔/켬 간 단계·대사·종료 상태 차이가 없었고, 제작자의 실제 플레이 로그에서도 규칙 위반은 0건이었고, 이 플러그인 탓으로 확인된 CTD는 없었습니다.</p>
+<p style="margin:0 0 24px 0;color:#56636b;font-size:14px;">위 표와 <span style="font-family:Consolas,monospace;font-size:13px;">Alduin's Wall</span> 여관 장면 퀘스트 시험(본 실행 30회 + 중간 저장·재로드 12회, 조건 간 차이 0)은 <b>v0.3.1 이전 구 지나치기 규칙(변경 호출도 추월)</b> 기준 측정치입니다. 과거 변경 호출 전체를 보류했던 "읽기만 앞지르기" 시험에서는 30 FPS 장비 해소가 29~37% 단축되었으며, v0.3.2의 <b>읽기 전용 추월</b>(맨 앞은 순정 순서, 추월만 확인된 읽기 제한)에 대한 30·42 FPS 장비 해소·퀘스트 재검증은 아직 미실시입니다. v0.3.2 최종 DLL은 AE 1.6.1170 30 FPS 3분 스모크(<span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=true</span> 포함)에서 추가 호출 1,280건·규칙 위반 0·대기열 재구성 0·크래시 0으로 통과했습니다.</p>
 
 <div style="background:#ffffff;border:1px solid #2c5873;padding:20px 22px;margin:0 0 24px 0;text-align:center;">
-<p style="margin:0 0 6px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">다운로드 · v0.3.1-exp1 (SE 1.5.97 + AE 1.6.640~1.6.1179 단일 DLL)</p>
-<p style="margin:0 0 12px 0;"><a href="https://github.com/servaltullius/PapyrusCatchUp/releases/download/v0.3.1-exp1/PapyrusCatchUp-0.3.1-SE-AE-20261121.zip" style="display:inline-block;background:#2c5873;color:#ffffff;text-decoration:none;font-weight:bold;padding:10px 22px;border-radius:4px;font-size:15px;">PapyrusCatchUp-0.3.1-SE-AE-20261121.zip 받기</a></p>
-<p style="margin:0;font-size:13px;color:#56636b;">릴리즈 페이지: <a href="https://github.com/servaltullius/PapyrusCatchUp/releases/tag/v0.3.1-exp1" style="color:#2c5873;">github.com/servaltullius/PapyrusCatchUp/releases/tag/v0.3.1-exp1</a></p>
+<p style="margin:0 0 6px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">다운로드 · v0.3.2-exp1 (SE 1.5.97 + AE 1.6.640~1.6.1179 + AE 1.7.104 단일 DLL)</p>
+<p style="margin:0 0 12px 0;"><a href="https://github.com/servaltullius/PapyrusCatchUp/releases/download/v0.3.2-exp1/PapyrusCatchUp-0.3.2-SE-AE-20261129.zip" style="display:inline-block;background:#2c5873;color:#ffffff;text-decoration:none;font-weight:bold;padding:10px 22px;border-radius:4px;font-size:15px;">PapyrusCatchUp-0.3.2-SE-AE-20261129.zip 받기</a></p>
+<p style="margin:0 0 4px 0;font-size:13px;color:#56636b;">릴리즈 페이지: <a href="https://github.com/servaltullius/PapyrusCatchUp/releases/tag/v0.3.2-exp1" style="color:#2c5873;">github.com/servaltullius/PapyrusCatchUp/releases/tag/v0.3.2-exp1</a></p>
+<p style="margin:0;font-family:Consolas,monospace;font-size:12px;color:#56636b;">ZIP SHA-256: 73854518… · DLL SHA-256: 75A418AE…</p>
 </div>
 
 <div style="background:#f8fafa;border:1px solid #c9d2d6;padding:20px 22px;margin:0 0 24px 0;">
 <p style="margin:0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">설치·제거 및 요구 사항</p>
 <ul style="margin:8px 0 0 0;padding-left:20px;">
-<li style="margin:0 0 6px 0;"><b>지원 버전 (단일 DLL):</b> <b>Skyrim SE 1.5.97</b> 및 <b>AE 1.6.640 / 1.6.659(GOG) / 1.6.1130 / 1.6.1170 / 1.6.1179(GOG)</b>을 지원합니다. <b>AE 1.7.x는 아직 미지원</b>이며, 목록에 없는 버전(1.7.x 포함)에서는 플러그인이 스스로 로드를 거절하고, 목록 안의 버전이라도 훅 지점의 기계어가 확인한 것과 다르면 훅을 걸지 않고 꺼진 채 로그만 남깁니다.</li>
-<li style="margin:0 0 6px 0;"><b>버전별 검증 현황:</b> <b>AE 1.6.1170</b>은 제작자 환경에서 실제로 돌려 확인했습니다(아래 시험 범위 안에서). <b>SE 1.5.97</b>은 실행 파일을 디스어셈블해 훅 지점과 읽기 함수를 대조했습니다. <b>AE 1.6.640 / 1.6.659 / 1.6.1130 / 1.6.1179</b>는 실행 파일이 없어, 쓰는 주소 ID가 모두 있는지만 확인했고 훅 지점은 게임 안에서 1.6.1170과 같은 기계어일 때만 켜집니다. 이 버전들의 실제 인게임 구동 확인은 이번 실험판에서 처음 받습니다. (1.5.97 / 1.6.640 실행 성공·실패 로그 제보를 특히 환영합니다!)</li>
-<li style="margin:0 0 6px 0;"><b>필수 모드:</b> 각 게임 버전에 맞는 <b>SKSE64</b>와 <b>Address Library for SKSE Plugins</b> (SE 1.5.97은 SE용, AE 1.6.x는 AE용). 참고로 SKSE 네이티브 14종은 1.6.1170 + SKSE 2.2.8에서만 읽기로 인정되며, 1.5.97·1.6.640 등에서는 게임 읽기 30종 + 자동 프로퍼티 읽기 + 게임 도우미만 읽기로 인정합니다(효과가 그만큼 작을 수 있습니다).</li>
-<li style="margin:0 0 6px 0;"><b>설치:</b> ZIP 파일을 MO2에서 일반 모드처럼 설치하고 활성화하면 바로 켜집니다. (이전에 <span style="font-family:Consolas,monospace;font-size:13px;">v0.3.0</span>이나 <span style="font-family:Consolas,monospace;font-size:13px;">AdaptivePapyrusBudget</span> 테스트판을 쓰셨다면 교체해 주세요.)</li>
-<li style="margin:0 0 6px 0;"><b>제거 안전성:</b> <b>세이브 파일에 아무것도 쓰지 않는 순수 SKSE DLL</b>입니다. 플러그인 전용 데이터가 세이브에 남지 않으므로 끄고 빼도 세이브를 못 여는 일은 없습니다. 다만 켜 둔 동안 스크립트가 바꾼 게임 상태(퀘스트 진행 등)는 세이브에 그대로 남고, 플러그인을 뺀 뒤 이어서 진행하는 경우는 따로 시험하지 않았습니다.</li>
-<li style="margin:0;"><b>호환성:</b> <span style="font-family:Consolas,monospace;font-size:13px;">SSE Display Tweaks</span>, <span style="font-family:Consolas,monospace;font-size:13px;">Papyrus Tweaks NG</span>와 함께 쓴 상태로 시험했습니다(Papyrus Tweaks NG의 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls</span> 조합은 미시험). 설치할 때 훅 지점의 기계어를 확인하고 추가 순환마다 자기 훅이 그대로인지 보므로, 예상과 다른 실행 파일이나 나중에 같은 자리를 덮은 플러그인을 만나면 스스로 꺼지고 로그를 남깁니다. 다른 곳을 고쳐 VM 동작을 바꾸는 플러그인까지 잡지는 못합니다.</li>
+<li style="margin:0 0 6px 0;"><b>지원 버전 (단일 DLL):</b> <b>Skyrim SE 1.5.97</b>, <b>AE 1.6.640 / 1.6.659(GOG) / 1.6.1130 / 1.6.1170 / 1.6.1179(GOG)</b>, <b>AE 1.7.104</b>를 지원합니다. 목록에 없는 버전(1.7.104 밖의 1.7.x 포함)은 스스로 로드를 거절하며, 목록 안의 버전이라도 훅 지점의 기계어가 확인한 것과 다르면 훅을 걸지 않고 꺼진 채 로그만 남깁니다.</li>
+<li style="margin:0 0 6px 0;"><b>버전별 검증 현황:</b> <b>AE 1.6.1170</b>은 제작자 환경에서 v0.3.2 스모크와 실구동을 확인했습니다(SKSE 2.2.6 인게임 실행은 미확인). <b>SE 1.5.97</b>은 실행 파일 대조와 v0.3.1 제보 로그 1건(약 70 FPS 환경)으로 로드·훅 설치·추가 순환(17회)·위반 0을 확인했습니다(저FPS 효과 및 v0.3.2 실구동은 미확인). <b>AE 1.7.104</b>는 실행 파일 대조와 순정 스팀 메인 메뉴 훅 설치까지만 확인했습니다(게임플레이 미확인). <b>AE 1.6.640 / 1.6.659 / 1.6.1130 / 1.6.1179</b>는 주소 ID 존재만 확인했고 인게임 구동은 미확인입니다. (1.5.97 / 1.6.640 / 1.7.104 실행 로그 제보를 환영합니다!)</li>
+<li style="margin:0 0 6px 0;"><b>필수 모드:</b> 각 게임 버전에 맞는 <b>SKSE64</b>와 <b>Address Library for SKSE Plugins</b> (SE 1.5.97은 SE용, AE 1.6.x/1.7.104는 AE용). SKSE 네이티브 14종과 <span style="font-family:Consolas,monospace;font-size:13px;">StringUtil</span>은 AE 1.6.1170 + SKSE 2.2.6/2.2.8에서만 읽기로 인정되며, 그 외 버전에서는 게임 읽기 30종 + 자동 프로퍼티 읽기 + 게임 도우미만 읽기로 인정합니다.</li>
+<li style="margin:0 0 6px 0;"><b>설치:</b> ZIP 파일을 MO2에서 일반 모드처럼 설치하고 활성화하면 바로 켜집니다. (이전에 <span style="font-family:Consolas,monospace;font-size:13px;">v0.3.0</span>, <span style="font-family:Consolas,monospace;font-size:13px;">v0.3.1</span>이나 <span style="font-family:Consolas,monospace;font-size:13px;">AdaptivePapyrusBudget</span> 테스트판을 쓰셨다면 기존 모드를 끄고 교체해 주세요.)</li>
+<li style="margin:0 0 6px 0;"><b>제거 안전성:</b> <b>세이브 파일에 아무것도 쓰지 않는 순수 SKSE DLL</b>입니다. 끄고 빼도 세이브를 못 여는 일은 없습니다. 다만 켜 둔 동안 스크립트가 바꾼 게임 상태(퀘스트 진행 등)는 세이브에 그대로 남고, 플러그인을 뺀 뒤 이어서 진행하는 경우는 따로 시험하지 않았습니다.</li>
+<li style="margin:0;"><b>호환성:</b> <span style="font-family:Consolas,monospace;font-size:13px;">SSE Display Tweaks</span>, <span style="font-family:Consolas,monospace;font-size:13px;">Papyrus Tweaks NG</span>(4.1.1·4.2.1)와 함께 확인했습니다. v0.3.2에서는 <span style="font-family:Consolas,monospace;font-size:13px;">Papyrus Tweaks NG</span>의 실험 옵션 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=true</span>와 함께 켠 30 FPS 스모크(위반 0)까지 확인했으나, 장시간 실플레이와 전투 중 안정성은 이번 실험판으로 추가 확인 중입니다. 설치 후 다른 플러그인이 같은 훅 자리를 덮으면 스스로 꺼지고 로그를 남깁니다.</li>
 </ul>
 </div>
 
@@ -83,7 +95,7 @@
 <tr>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">EngageBelowFPS</td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">50</td>
-<td style="border:1px solid #c9d2d6;padding:8px 10px;">최근 0.5초 평균 엔진 FPS가 이 값 아래일 때만 개입</td>
+<td style="border:1px solid #c9d2d6;padding:8px 10px;">최근 0.5초 평균 엔진 FPS가 이 값 아래일 때만 개입(단발 긴 프레임 무시)</td>
 </tr>
 <tr>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">TargetFPS</td>
@@ -93,12 +105,12 @@
 <tr>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls</td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">true</td>
-<td style="border:1px solid #c9d2d6;padding:8px 10px;">추가 순환에서 다음 프레임을 기다려야 하는 호출이 대기열 맨 앞에 있어도 멈추지 않고, 그 뒤의 호출을 먼저 실행합니다. 효과가 훨씬 크지만, 다른 스크립트가 먼저 대기열에 넣은 호출보다 뒤의 호출이 먼저 실행될 수 있습니다(순정에는 없는 순서). 기다린 호출끼리의 순서는 지켜집니다. 순서 민감 퀘스트·모드에서 이상이 보이면 <span style="font-family:Consolas,monospace;font-size:13px;">false</span>로 끄실 수 있습니다.</td>
+<td style="border:1px solid #c9d2d6;padding:8px 10px;"><b>읽기 전용 추월(v0.3.2~).</b> 대기열 맨 앞은 순정 순서로 실행하고, 막힌 호출을 지나칠 때는 확인된 읽기 전용 네이티브(<span style="font-family:Consolas,monospace;font-size:13px;">kCall</span>)만 앞질러 실행합니다. 대기열의 상태 변경 호출과 latent 반환은 원래 상대 순서를 유지합니다. 그래도 순서 민감 모드에서 이상이 보이면 <span style="font-family:Consolas,monospace;font-size:13px;">false</span>로 끄실 수 있습니다.</td>
 </tr>
 <tr>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">MaxExtraMS</td>
 <td style="border:1px solid #c9d2d6;padding:8px 10px;text-align:center;font-family:Consolas,monospace;font-size:13px;">2.0</td>
-<td style="border:1px solid #c9d2d6;padding:8px 10px;">프레임당 새 추가 순환을 시작하지 않는 기준 시간(ms). 이미 시작한 순환은 끝까지 돌기 때문에 넘을 수 있습니다(제작자 플레이에서 가장 길었던 프레임은 약 16ms). 상한의 2배를 넘으면 3초간 자동 휴식하고, 그 프레임에 실행된 스크립트 함수 이름을 로그에 남깁니다(그중 어느 것이 느렸는지까지는 가리지 못합니다).</td>
+<td style="border:1px solid #c9d2d6;padding:8px 10px;">프레임당 새 추가 순환을 시작하지 않는 기준 시간(ms). 이미 시작한 순환은 끝까지 돌기 때문에 넘을 수 있으며, 상한의 2배를 넘으면 3초간 자동 휴식하고 그 프레임에 실행된 스크립트 함수 이름을 로그에 남깁니다.</td>
 </tr>
 </table>
 <p style="margin:0 0 24px 0;color:#56636b;font-size:14px;">※ 세이브 로드·로딩 화면 직후 10초 동안은 초기 스크립트 폭주를 피하기 위해 자동으로 개입을 보류합니다.</p>
@@ -106,23 +118,23 @@
 <div style="background:#ffffff;border-left:4px solid #2c5873;padding:16px 18px;margin:0 0 24px 0;">
 <p style="margin:0 0 8px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">아직 확인하지 못한 점 (실험판 주의)</p>
 <ul style="margin:0;padding-left:20px;">
-<li style="margin:0 0 6px 0;"><b>모드·퀘스트 범위:</b> 지금까지 확인한 것은 한 가지 대형 모드팩 구성과 <span style="font-family:Consolas,monospace;font-size:13px;">Alduin's Wall</span> 여관 장면·장비 변경·셀 이동입니다. 다른 퀘스트나 서드파티 모드에서 순정과 다른 실행 순서에 민감한 스크립트가 나올 수 있습니다.</li>
-<li style="margin:0 0 6px 0;"><b>CPU 100% 병목 환경:</b> 실플레이 32~49 FPS 구간에서 프레임당 추가 비용은 평균 0.07~0.19 ms였지만, CPU가 완전히 포화된 저사양 환경에서의 프레임타임 영향은 이번 실험판 로그로 함께 확인하려 합니다.</li>
-<li style="margin:0 0 6px 0;"><b>원인 모를 로딩 멈춤 1건:</b> 퀘스트 시험 초기에 <span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=true</span> 회차 하나가 로딩 화면에서 멈췄고 원인을 찾지 못했습니다. 그 뒤 본 실행 30회와 저장·재로드 12회에서는 다시 나지 않았지만, 로딩 중 멈춤이 보이면 이 옵션을 <span style="font-family:Consolas,monospace;font-size:13px;">false</span>로 바꿔 보시고 알려 주세요.</li>
-<li style="margin:0;"><b>Papyrus Tweaks 미사용(순정 연산 한도 100) 환경:</b> 시험 환경은 <span style="font-family:Consolas,monospace;font-size:13px;">iMaxOpsPerFrame=500</span> 기준이었습니다.</li>
+<li style="margin:0 0 6px 0;"><b>읽기 전용 추월의 실효·퀘스트 재검증:</b> v0.3.2에서 추월 범위를 확인된 읽기로 좁힌 뒤 30 FPS 스모크 통과는 확인했지만, 30/42 FPS 장비 해소 단축 폭과 퀘스트 진행 재측정, 제보되었던 전투 중 킬 굳음 해소 여부는 이번 테스트에서 확인이 필요합니다.</li>
+<li style="margin:0 0 6px 0;"><b>모드·런타임 범위:</b> AE 1.6.1170 외 버전(SE 1.5.97 저FPS, AE 1.6.640·659·1130·1179, AE 1.7.104 게임플레이)은 아직 충분히 검증되지 않았습니다.</li>
+<li style="margin:0 0 6px 0;"><b>CPU 100% 병목 및 순정 연산 한도(100) 환경:</b> 시험 환경은 <span style="font-family:Consolas,monospace;font-size:13px;">iMaxOpsPerFrame=500</span> 기준이었고, CPU 완전 포화 구간에서의 프레임타임 영향은 로그로 함께 확인 중입니다.</li>
+<li style="margin:0;"><b>원인 모를 로딩 멈춤 1건 (초기 11-10):</b> 초기 구 규칙 시험에서 로딩 화면 멈춤 1건이 있었고 이후 42회차에서는 재현되지 않았습니다. 로딩 중 멈춤이 보이면 <span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=false</span>로 바꿔 보시고 알려 주세요.</li>
 </ul>
 </div>
 
 <div style="background:#f8fafa;border:1px solid #c9d2d6;padding:20px 22px;margin:0 0 24px 0;">
 <p style="margin:0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">테스터분들께 듣고 싶은 것</p>
 <ol style="margin:8px 0 0 0;padding-left:20px;">
-<li style="margin:0 0 6px 0;">엔진 FPS가 50 아래로 내려가는 구간에서 MCM·장비·전투·장면 반응이 빨라졌다고 체감되시나요?</li>
-<li style="margin:0 0 6px 0;">반대로 툭 끊김(스터터링)이나 프레임 저하가 새로 느껴지는 구간이 있나요?</li>
-<li style="margin:0 0 6px 0;">퀘스트 진행 꼬임, 장면 멈춤, CTD 같은 이상 증상이 나오면 꼭 알려 주세요.</li>
+<li style="margin:0 0 6px 0;">v0.3.1에서 전투·적 처치 시 캐릭터가 잠깐 굳던 증상이 v0.3.2(<span style="font-family:Consolas,monospace;font-size:13px;">SkipWaitingCalls=true</span> 기본값)에서 해소되었는지</li>
+<li style="margin:0 0 6px 0;">엔진 FPS가 50 아래로 내려가는 구간에서 MCM·장비·전투·장면 반응 개선이 체감되시는지</li>
+<li style="margin:0;">1.5.97 / 1.6.640 / 1.7.104 실행 성공·실패 여부, 퀘스트 꼬임, 스터터링, CTD 등 이상 증상 여부</li>
 </ol>
 <p style="margin:12px 0 4px 0;"><b>로그 파일 위치 (문제 제보나 후기 때 함께 올려 주시면 큰 도움이 됩니다):</b></p>
 <p style="margin:0 0 6px 0;font-family:Consolas,monospace;font-size:13px;background:#ffffff;border:1px solid #c9d2d6;padding:8px 10px;">내 문서\My Games\Skyrim Special Edition\SKSE\PapyrusCatchUp.log<br><span style="color:#56636b;font-size:12px;">(GOG판은 Skyrim Special Edition GOG\SKSE\PapyrusCatchUp.log)</span></p>
-<p style="margin:0;color:#56636b;font-size:13.5px;">이전 실행 로그도 같은 폴더에 <span style="font-family:Consolas,monospace;font-size:12.5px;">PapyrusCatchUp-날짜-시각.log</span> 이름으로 최근 50개까지 자동 보관됩니다. 느린 프레임이 걸리면 어떤 스크립트가 돌았는지도 로그에 찍힙니다.</p>
+<p style="margin:0;color:#56636b;font-size:13.5px;">이전 실행 로그도 같은 폴더에 <span style="font-family:Consolas,monospace;font-size:12.5px;">PapyrusCatchUp-날짜-시각.log</span> 이름으로 최근 50개까지 자동 보관됩니다. 설치 줄에 <span style="font-family:Consolas,monospace;font-size:12.5px;">skip waiting calls=true (read-only overtake)</span>가 찍히면 정상 적용된 것입니다.</p>
 </div>
 
 <p style="margin:0;color:#56636b;font-size:13.5px;text-align:center;">소스 코드 및 상세 기술 문서: <a href="https://github.com/servaltullius/PapyrusCatchUp" style="color:#2c5873;">github.com/servaltullius/PapyrusCatchUp</a></p>
