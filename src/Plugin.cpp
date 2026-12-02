@@ -19,7 +19,8 @@ namespace
 
     constexpr auto legacyHooksRuntime = SKSE::RUNTIME_SSE_1_6_1170;
     constexpr auto pluginName = "PapyrusCatchUp";
-    constexpr auto pluginVersion = REL::Version{ 0, 3, 2, 0 };
+    // The fourth part numbers experimental builds of one version: 0.3.2.1 is v0.3.2-exp2.
+    constexpr auto pluginVersion = REL::Version{ 0, 3, 2, 1 };
     constexpr auto iniName = L"PapyrusCatchUp.ini";
 
     // Runtimes whose Address Library files were checked to hold every ID this plugin resolves
