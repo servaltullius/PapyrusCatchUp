@@ -2,7 +2,8 @@
 
 For a folder of logs or single files: per plugin version and runtime, the sessions, report lines,
 counted frames, how many of them were below the engage rate, engaged and held frames, extra cycles
-and calls, guard violations, overrun pauses, warnings, the hook sites other plugins had hooked, and
+and calls, guard violations, overrun pauses, warnings, the hook sites other plugins had hooked, the
+lines that say when extra cycles started and stopped (and whether a log ended while they ran), and
 the slow-frame lines. Reads the report line of 0.3.1 and earlier (no below_engage) as well.
 
 Usage: python tests/summarize_play_logs.py <folder or log file> [...]
@@ -43,10 +44,12 @@ def main():
     if not files:
         sys.exit("no log files")
     groups = defaultdict(lambda: {"sessions": 0, "lines": 0, "short": 0, "low_lines": 0, "avg_ms_weighted": 0.0,
-                                  "warnings": 0, "max_frame_extra_ms": 0.0, **{f: 0 for f in FIELDS}})
-    chained, slow_frames, warnings, unparsed = Counter(), [], [], 0
+                                  "warnings": 0, "starts": 0, "stops": 0, "max_frame_extra_ms": 0.0, **{f: 0 for f in FIELDS}})
+    chained, slow_frames, stretch_logs, warnings, unparsed = Counter(), [], [], [], 0
     for path in files:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        # The stretch lines of this log: how many starts and stops, and the last one of them.
+        stretch = {"starts": 0, "stops": 0, "last": None}
         loaded = re.search(r"Loaded (\w+) v([\d-]+) on Skyrim ([\d-]+) \(SKSE (\w+)\)", text)
         key = (loaded[2], loaded[3], loaded[4]) if loaded else ("before 0.3.1", "?", "?")
         group = groups[key]
@@ -60,6 +63,15 @@ def main():
                 chained[(key[1], hooked[1], hooked[2])] += 1
             if "VM catch-up slow frame:" in line or "VM catch-up paused for" in line:
                 slow_frames.append(f"{path.name}: {line[line.find('VM catch-up'):][:260]}")
+            for kind in ("started", "stopped"):
+                prefix = f"VM catch-up: extra cycles {kind}"
+                if prefix in line:
+                    counter = "starts" if kind == "started" else "stops"
+                    group[counter] += 1
+                    stretch[counter] += 1
+                    stamp = re.search(r"\[(\d\d:\d\d:\d\d(?:\.\d+)?)\]", line)
+                    detail = line[line.find(prefix) + len(prefix):].lstrip(" ,:")
+                    stretch["last"] = (kind, stamp[1] if stamp else "?", detail[:200])
             if "VM catch-up: frames=" not in line:
                 continue
             values = {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)(?=\s|$)", line)}
@@ -81,6 +93,8 @@ def main():
             extra = re.search(r"max_frame_extra_ms=([\d.]+)", line)
             if extra:
                 group["max_frame_extra_ms"] = max(group["max_frame_extra_ms"], float(extra[1]))
+        if stretch["last"]:
+            stretch_logs.append((path.name, stretch))
 
     print(f"{len(files)} log file(s)")
     for (version, runtime, skse), g in sorted(groups.items()):
@@ -98,6 +112,7 @@ def main():
                   f"guard violations {g['guard_violations']}, warnings {g['warnings']}")
         else:
             print(f"  no counted frames, guard violations {g['guard_violations']}, warnings {g['warnings']}")
+        print(f"  stretches of extra cycles started {g['starts']}, stopped {g['stops']} (0 for logs before these lines existed)")
     if chained:
         print("\nhook sites already hooked by another plugin (runtime, site, owner: sessions):")
         for (runtime, site, owner), count in sorted(chained.items()):
@@ -105,6 +120,15 @@ def main():
     if warnings:
         print(f"\nwarnings and errors ({len(warnings)}, first 20):")
         print("\n".join("  " + w for w in warnings[:20]))
+    if stretch_logs:
+        # A log whose last stretch line is a start ended while extra cycles were running: the last
+        # one ran less than 30 s, plus the time since the VM last updated, before it ended. That is
+        # a crash or a game closed while catch-up ran; the log does not say which.
+        print(f"\nlast stretch line of each log with any ({len(stretch_logs)} log(s), last 30):")
+        for name, stretch in stretch_logs[-30:]:
+            kind, stamp, detail = stretch["last"]
+            state = "ended while running (crash, or the game closed then)" if kind == "started" else "stopped"
+            print(f"  {name}: {state}, {stretch['starts']} start(s) and {stretch['stops']} stop(s); last at {stamp}: {kind} {detail}")
     if slow_frames:
         print(f"\noverrun pauses and slow frames ({len(slow_frames)}, first 30):")
         print("\n".join("  " + s for s in slow_frames[:30]))

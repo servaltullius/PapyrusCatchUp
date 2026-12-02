@@ -7,6 +7,7 @@
 #include "NativeClassification.h"
 #include "QueueOrder.h"
 #include "SlowFrameReport.h"
+#include "StretchReport.h"
 
 #include <algorithm>
 #include <clocale>
@@ -810,6 +811,60 @@ int main()
         "Multiple unknown names collapse into one count");
     Check(SlowFrameReport::Summarize({ "A.f", "B.g", "C.h", "D.i" }, 2) == "A.f, B.g (+2 more)",
         "Equal counts keep their order and the rest is counted");
+
+    // The lines written when extra cycles start and stop. Each frame calls Quiet, then Begin and Count
+    // when it runs extra cycles, as RunExtraCycles does.
+    {
+        using namespace std::chrono_literals;
+        using StretchReport::Clock;
+        StretchReport::Tracker tracker;
+        // The clock's epoch is an ordinary time, not "no extra cycle yet".
+        const Clock::time_point t0{};
+        const auto frame = [&tracker](Clock::time_point now, unsigned cycles) {
+            Check(!tracker.Quiet(now), "No stretch ends in a frame that runs extra cycles in this sequence");
+            const auto start = tracker.Begin(now);
+            tracker.Count(cycles);
+            return start;
+        };
+        const auto first = frame(t0, 2);
+        Check(first && first->first && first->quietSeconds == 0.0, "The first extra cycle of a session is reported as the first");
+        Check(!frame(t0 + 16ms, 1), "The next frame of the same stretch is not reported, even at the clock's epoch");
+        Check(!frame(t0 + 20s, 1), "Frames within the quiet gap continue the stretch");
+        // 25 s after the last extra cycle and 45 s after the first: the gap counts from the last one.
+        Check(!tracker.Quiet(t0 + 45s), "The quiet gap is measured from the last extra cycle, not the first");
+        Check(!tracker.Quiet(t0 + 50s - 1ms), "Just under the quiet gap the stretch goes on");
+        const auto ended = tracker.Quiet(t0 + 50s);
+        Check(ended && Near(ended->sinceLastSeconds, 30.0, 1e-9) && Near(ended->lengthSeconds, 20.0, 1e-9) &&
+                  ended->frames == 3 && ended->cycles == 4,
+            "A whole quiet gap ends the stretch with its length, frames and cycles");
+        Check(!tracker.Quiet(t0 + 60s), "An ended stretch is reported once");
+        const auto again = frame(t0 + 65500ms, 1);
+        Check(again && !again->first && Near(again->quietSeconds, 45.5, 1e-9),
+            "Extra cycles after the quiet gap start a new stretch with the real length of the gap");
+        const auto atLoad = tracker.Reset(t0 + 66s);
+        Check(atLoad && Near(atLoad->sinceLastSeconds, 0.5, 1e-9) && atLoad->lengthSeconds == 0.0 && atLoad->frames == 1 &&
+                  atLoad->cycles == 1,
+            "A load ends a running stretch");
+        Check(!tracker.Reset(t0 + 67s), "A load without a running stretch ends nothing");
+        const auto afterLoad = frame(t0 + 67s, 1);
+        Check(afterLoad && afterLoad->first && afterLoad->quietSeconds == 0.0,
+            "The first extra cycle after a load is reported as the first again");
+        Check(tracker.Quiet(t0 + 120s).has_value(), "That stretch ends after its own quiet gap");
+        Check(!tracker.Reset(t0 + 121s), "A load after the stretch ended ends nothing");
+        const auto afterLongGap = frame(t0 + 122s, 1);
+        Check(afterLongGap && afterLongGap->first, "After a load the start is the first one, whatever the gap before it");
+
+        // Begin without Quiet first (not what RunExtraCycles does) still starts a new stretch after
+        // the quiet gap; only the end line of the old one is lost.
+        StretchReport::Tracker unchecked;
+        (void)unchecked.Begin(t0);
+        const auto restarted = unchecked.Begin(t0 + 40s);
+        Check(restarted && !restarted->first && Near(restarted->quietSeconds, 40.0, 1e-9),
+            "A frame after the quiet gap starts a new stretch even when Quiet was not called");
+        const auto restartedEnd = unchecked.Quiet(t0 + 70s);
+        Check(restartedEnd && restartedEnd->frames == 1 && restartedEnd->lengthSeconds == 0.0,
+            "The new stretch counts only its own frames");
+    }
 
     // Call-site finder: locates E8 relative calls by resolved target, disambiguates repeated
     // callees with a prefix, and falls back to a unique prefix when another plugin already hooked

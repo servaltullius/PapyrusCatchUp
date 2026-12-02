@@ -6,6 +6,7 @@
 #include "NativeClassification.h"
 #include "QueueOrder.h"
 #include "SlowFrameReport.h"
+#include "StretchReport.h"
 
 #include "RE/F/FunctionMessage.h"
 
@@ -275,6 +276,8 @@ namespace
     std::uint64_t closedUpdates{};
     bool closedReported{};
     Clock::time_point nextLog{};
+    // The current stretch of extra cycles, for the lines that say when they start and stop.
+    StretchReport::Tracker stretch;
     Clock::time_point settleUntil{};
     Clock::time_point pausedUntil{};
     // Written by the load message without stateLock, which the hook holds while it waits for jobs.
@@ -1838,6 +1841,55 @@ namespace
             std::chrono::duration<double>(now - closedSince).count(), closedUpdates, stats.gateCloses);
     }
 
+    // One line, written at once, when extra cycles start and one when they stop (see
+    // StretchReport.h). A crash late in a report period otherwise leaves no trace of whether
+    // catch-up ran just before it; the logger flushes every line, so these survive the crash. The
+    // start line is written before the first extra cycle of its frame runs, so a crash inside that
+    // cycle still finds it in the log. Not written, nor tracked, when the periodic report is off.
+    void ReportStretchStart(Clock::time_point now, double intervalMS)
+    {
+        if (settings.logIntervalSeconds == 0) {
+            return;
+        }
+        const auto start = stretch.Begin(now);
+        if (!start) {
+            return;
+        }
+        try {
+            if (start->first) {
+                SKSE::log::info("VM catch-up: extra cycles started, the first since the game started or the last load (save, new "
+                                "game or loading screen): frame {:.1f} ms, smoothed {:.1f} ms (engages above {:.1f} ms)",
+                    intervalMS, policy.SmoothedMS(), policy.EngageMS());
+            } else {
+                SKSE::log::info("VM catch-up: extra cycles started after {:.0f} s without any: frame {:.1f} ms, smoothed {:.1f} ms "
+                                "(engages above {:.1f} ms)",
+                    start->quietSeconds, intervalMS, policy.SmoothedMS(), policy.EngageMS());
+            }
+        } catch (...) {
+            // A report line is not worth anything that could go wrong in the game's VM job.
+        }
+    }
+
+    void ReportStretchEnd(const std::optional<StretchReport::End>& end, bool load)
+    {
+        if (!end) {
+            return;
+        }
+        try {
+            if (load) {
+                SKSE::log::info("VM catch-up: extra cycles stopped (a load): the last one ran {:.1f} s ago; the stretch lasted "
+                                "{:.1f} s with {} cycle(s) in {} frame(s)",
+                    end->sinceLastSeconds, end->lengthSeconds, end->cycles, end->frames);
+            } else {
+                SKSE::log::info("VM catch-up: extra cycles stopped (none for {} s): the last one ran {:.1f} s ago; the stretch "
+                                "lasted {:.1f} s with {} cycle(s) in {} frame(s)",
+                    StretchReport::quietGap.count(), end->sinceLastSeconds, end->lengthSeconds, end->cycles, end->frames);
+            }
+        } catch (...) {
+            // A report line is not worth anything that could go wrong in the game's VM job.
+        }
+    }
+
     // Returns whether the hooks collect during the next frame: the gate is open and the smoothed
     // frame rate is below the engage rate. Only a frame they collected in may run extra cycles, so
     // above the engage rate every hook passes its call straight through.
@@ -1846,6 +1898,9 @@ namespace
         const std::lock_guard lock(stateLock);
         const auto now = Clock::now();
         const auto last = std::exchange(previousCycle, now);
+        // Every VM update, the gate open or not, so that a stretch also ends behind a closed gate or
+        // after extra cycles were turned off.
+        ReportStretchEnd(stretch.Quiet(now), false);
         const bool gateOpen = gameplayGate && gameplayGate();
         if (!gateOpen || !Chain::HooksIntact()) {
             if (gateOpen) {
@@ -1891,6 +1946,7 @@ namespace
             appliedLoad = load;
             settleUntil = Clock::time_point(Clock::duration(load)) + settleAfterLoad;
             pausedUntil = {};
+            ReportStretchEnd(stretch.Reset(now), true);
         }
         // While held after a load or paused after an overrun, no extra cycle can run anyway; turn
         // hook collection off so the burst pays zero classification/lock overhead.
@@ -1934,8 +1990,14 @@ namespace
             return engaged;
         }
 
+        // The loop below runs at least one extra cycle (allowed > 0, and its first pass checks
+        // nothing). The start line is written before it, so that a crash inside that cycle still
+        // finds it in the log; the time the write took is left out of the frame's extra time.
+        const auto reportStart = Clock::now();
+        ReportStretchStart(now, intervalMS);
+        const auto reportTime = Clock::now() - reportStart;
         const float passBudget = PassBudget();
-        const auto deadline = now + std::chrono::duration_cast<Clock::duration>(
+        const auto deadline = now + reportTime + std::chrono::duration_cast<Clock::duration>(
             std::chrono::duration<double, std::milli>(settings.maxExtraMS));
         // Releases the references to the function objects the frame's batches ran on any exit path.
         struct FrameRecordGuard
@@ -2034,8 +2096,11 @@ namespace
         }
 
         const auto end = Clock::now();
-        const double extraMS = std::chrono::duration<double, std::milli>(end - now).count();
+        const double extraMS = std::chrono::duration<double, std::milli>(end - now - reportTime).count();
         const bool paused = extraMS > settings.maxExtraMS * overrunFactor;
+        if (ran > 0 && settings.logIntervalSeconds != 0) {
+            stretch.Count(ran);
+        }
         if (paused) {
             pausedUntil = end + overrunPause;
             policy.DropCredit();
@@ -2131,6 +2196,7 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
         stats = {};
         previousCycle = {};
         nextLog = {};
+        stretch = {};
         Chain::ReserveRebuildScratch();
         // Capacity once, so that recording a frame never allocates (see frameFunctions).
         frameCycles.reserve(CatchUpPolicy::maxPassLimit);
