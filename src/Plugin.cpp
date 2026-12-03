@@ -39,9 +39,9 @@ namespace
     {
         return std::ranges::find(supportedRuntimes, version) != supportedRuntimes.end();
     }
-    // Logs of earlier game sessions kept beside the current one (LogHistory.h). A log is a few
-    // kilobytes, and on a day of many short launches ten of them covered only a few hours.
-    constexpr std::size_t keptLogs = 50;
+    // Logs of earlier game sessions kept in a folder beside the current one (LogHistory.h). A log is
+    // a few kilobytes, and on a day of automated launches fifty of them covered only five hours.
+    constexpr std::size_t keptLogs = 500;
     // Resolved once from the game executable's directory so CWD changes by other plugins cannot
     // hide INI files, while still passing through MO2's virtual Data\SKSE\Plugins view.
     std::filesystem::path ResolvePluginDirectory()
@@ -479,7 +479,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
         skse->RuntimeVersion().string(), skse->SKSEVersion());
     if (!history.kept.empty()) {
         SKSE::log::info("The previous session's log was kept as {}; {} older log(s) removed, up to {} are kept",
-            history.kept.filename().string(), history.removed, keptLogs);
+            history.kept.lexically_relative(*logDirectory).string(), history.removed, keptLogs);
     }
     if (!history.problem.empty()) {
         SKSE::log::warn("Earlier logs: {}", history.problem);

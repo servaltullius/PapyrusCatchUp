@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <clocale>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <share.h>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -719,7 +721,7 @@ int main()
         Check(!latch.Blocked(), "A reading opens a gate that a missed close event left closed");
     }
 
-    // Logs of earlier sessions: the previous log is renamed after its time, only the newest are kept.
+    // Logs of earlier sessions: the previous log is moved to a folder under its time, only the newest are kept.
     {
         std::tm time{};
         time.tm_year = 126;
@@ -742,12 +744,14 @@ int main()
         fs::remove_all(folder, error);
         fs::create_directories(folder);
         const auto write = [&folder](const char* name, const char* text) { std::ofstream(folder / name) << text; };
+        const auto kept = folder / "Plugin";
 
-        Check(LogHistory::Keep(folder, "Plugin", 3).kept.empty(), "Without a previous log nothing is kept");
+        Check(LogHistory::Keep(folder, "Plugin", 3).kept.empty() && !fs::exists(kept), "Without a previous log nothing is kept and no folder is made");
         write("Plugin.log", "");
         Check(LogHistory::Keep(folder, "Plugin", 3).kept.empty() && fs::exists(folder / "Plugin.log"), "An empty log is left for the next session");
 
         write("Plugin.log", "session");
+        // Where builds before the folder left them.
         write("Plugin-20260101-000000.log", "oldest");
         write("Plugin-20260102-000000.log", "older");
         write("Plugin-20260103-000000.log", "old");
@@ -756,22 +760,28 @@ int main()
         const auto result = LogHistory::Keep(folder, "Plugin", 3);
         Check(!result.kept.empty() && fs::exists(result.kept) && !fs::exists(folder / "Plugin.log") && result.problem.empty(),
             "The previous log is moved aside");
+        Check(result.kept.parent_path() == kept && result.kept.lexically_relative(folder) == fs::path("Plugin") / result.kept.filename(),
+            "into the folder of its own");
+        Check(!fs::exists(folder / "Plugin-20260102-000000.log") && !fs::exists(folder / "Plugin-20260103-000000.log"),
+            "together with the logs earlier builds left beside it");
         Check(LogHistory::IsKeptLog("Plugin", result.kept.filename().string()), "under a dated name");
-        Check(result.removed == 1 && !fs::exists(folder / "Plugin-20260101-000000.log") && fs::exists(folder / "Plugin-20260102-000000.log") &&
-                  fs::exists(folder / "Plugin-20260103-000000.log"),
+        Check(result.removed == 1 && !fs::exists(folder / "Plugin-20260101-000000.log") && !fs::exists(kept / "Plugin-20260101-000000.log") &&
+                  fs::exists(kept / "Plugin-20260102-000000.log") && fs::exists(kept / "Plugin-20260103-000000.log"),
             "Only the oldest kept log beyond the limit is deleted");
         Check(fs::exists(folder / "Other-20260101-000000.log") && fs::exists(folder / "Plugin-notes.log"), "Files of other names are not touched");
 
         // Another plugin's file whose name the narrow code page cannot hold must not stop the clean-up,
         // and a second log of the same second sorts after the first.
         std::ofstream(folder / fs::path(L"\U0001F600 other plugin.log")) << "x";
+        std::ofstream(kept / fs::path(L"\U0001F600 other plugin.log")) << "x";
         write("Plugin.log", "next session");
         const auto second = LogHistory::Keep(folder, "Plugin", 3);
         Check(second.problem.empty() && !second.kept.empty() && second.kept != result.kept, "A folder with such a name is handled without a problem");
-        Check(second.removed == 1 && !fs::exists(folder / "Plugin-20260102-000000.log") && fs::exists(folder / "Plugin-20260103-000000.log") &&
+        Check(second.removed == 1 && !fs::exists(kept / "Plugin-20260102-000000.log") && fs::exists(kept / "Plugin-20260103-000000.log") &&
                   fs::exists(result.kept) && fs::exists(second.kept),
             "The oldest kept log goes, the two newest stay");
-        Check(fs::exists(folder / fs::path(L"\U0001F600 other plugin.log")), "and the other plugin's file is still there");
+        Check(fs::exists(folder / fs::path(L"\U0001F600 other plugin.log")) && fs::exists(kept / fs::path(L"\U0001F600 other plugin.log")),
+            "and the files of other names are still there");
         Check(LogHistory::IsKeptLog<wchar_t>("Plugin", L"Plugin-20261112-140509-9.log") && !LogHistory::IsKeptLog<wchar_t>("Plugin", L"Plugin-20261112-140509-1.log") &&
                   !LogHistory::IsKeptLog<wchar_t>("Plugin", L"Plugin-20261112-14050\u0E59.log"),
             "Names are checked in the file system's characters");
@@ -781,22 +791,58 @@ int main()
         const auto none = LogHistory::Keep(folder, "Plugin", 0);
         Check(none.kept.empty() && none.removed == 0 && fs::exists(folder / "Plugin.log") && fs::exists(second.kept), "With zero logs to keep nothing is moved or deleted");
 
-        // A log another program holds open cannot be renamed; it stays, and the result says so.
+        // A log another program holds open cannot be renamed; it is copied, as the new session empties it.
+        // An earlier log held open stays where it is and is reported, and the previous one is still kept.
         write("Plugin.log", "held open");
+        write("Plugin-20260104-000000.log", "earlier, held open");
         {
             std::ifstream held(folder / "Plugin.log");
-            const auto locked = LogHistory::Keep(folder, "Plugin", 3);
-            Check(locked.kept.empty() && !locked.problem.empty() && fs::exists(folder / "Plugin.log"),
-                "A log that cannot be moved is left in place and reported");
+            std::ifstream heldEarlier(folder / "Plugin-20260104-000000.log");
+            const auto locked = LogHistory::Keep(folder, "Plugin", 4);
+            Check(locked.kept.parent_path() == kept && fs::file_size(locked.kept) == 9 && fs::exists(folder / "Plugin.log"),
+                "A log that cannot be moved is copied");
+            Check(!locked.problem.empty() && fs::exists(folder / "Plugin-20260104-000000.log"),
+                "An earlier log that cannot be moved is left in place and reported");
+        }
+        // Nobody may read this one: it can be neither moved nor copied.
+        {
+            std::FILE* const exclusive = _wfsopen((folder / "Plugin.log").c_str(), L"r", _SH_DENYRW);
+            Check(exclusive != nullptr, "The log can be opened for this test alone");
+            const auto locked = LogHistory::Keep(folder, "Plugin", 4);
+            std::fclose(exclusive);
+            Check(locked.kept.empty() && locked.problem.starts_with("the previous log could not be kept"),
+                "A log that cannot be moved or copied is reported");
+            Check(fs::exists(kept / "Plugin-20260104-000000.log"), "An earlier log is moved at the next launch after it was let go");
         }
 
         // A subdirectory that looks like a kept log name is skipped without stopping cleanup.
         fs::create_directories(folder / "Plugin-20260101-000001.log", error);
+        fs::create_directories(kept / "Plugin-20260101-000002.log", error);
         write("Plugin.log", "with dir");
         const auto withDir = LogHistory::Keep(folder, "Plugin", 3);
-        Check(withDir.problem.empty() && !withDir.kept.empty() && withDir.removed == 1 &&
-                  fs::is_directory(folder / "Plugin-20260101-000001.log"),
+        Check(withDir.problem.empty() && !withDir.kept.empty() && withDir.removed == 2 &&
+                  fs::is_directory(folder / "Plugin-20260101-000001.log") && fs::is_directory(kept / "Plugin-20260101-000002.log"),
             "Subdirectories with matching names are ignored and do not stop cleanup");
+
+        // An earlier log whose name is taken in the folder stays where it is; neither file is lost.
+        const auto taken = withDir.kept.filename();
+        std::ofstream(folder / taken) << "left beside";
+        const auto collision = LogHistory::Keep(folder, "Plugin", 3);
+        Check(collision.problem.empty() && fs::file_size(folder / taken) == 11 && fs::file_size(withDir.kept) == 8,
+            "A log of the same name is not replaced");
+        fs::remove(folder / taken, error);
+
+        // A file where the folder should be: the logs are kept beside the current one, and the result says so.
+        fs::remove_all(kept, error);
+        write("Plugin", "a file");
+        write("Plugin.log", "no folder");
+        write("Plugin-20260101-000000.log", "oldest");
+        write("Plugin-20260102-000000.log", "older");
+        const auto blocked = LogHistory::Keep(folder, "Plugin", 2);
+        Check(blocked.kept.parent_path() == folder && fs::file_size(blocked.kept) == 9 && !blocked.problem.empty() && fs::is_regular_file(kept),
+            "Without the folder the previous log is kept in the log folder");
+        Check(blocked.removed == 1 && !fs::exists(folder / "Plugin-20260101-000000.log") && fs::exists(folder / "Plugin-20260102-000000.log"),
+            "and only the newest of the logs there are kept as well");
 
         const auto missing = LogHistory::Keep(folder / "does-not-exist", "Plugin", 3);
         Check(missing.kept.empty() && missing.removed == 0, "A folder that does not exist changes nothing");
