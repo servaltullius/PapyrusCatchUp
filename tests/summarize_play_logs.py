@@ -31,8 +31,8 @@ def log_files(arguments):
         path = Path(argument)
         if path.is_dir():
             # Earlier sessions are in a folder of their own; builds up to v0.3.2-exp2 kept them beside the log.
-            files += (sorted((path / "PapyrusCatchUp").glob("PapyrusCatchUp*.log")) + sorted(path.glob("PapyrusCatchUp*.log")) +
-                      sorted(path.glob("AdaptivePapyrusBudget*.log")))
+            for name in ("PapyrusCatchUp*.log", "AdaptivePapyrusBudget*.log"):
+                files += sorted((path / "PapyrusCatchUp").glob(name)) + sorted(path.glob(name))
         elif path.is_file():
             files.append(path)
         else:
