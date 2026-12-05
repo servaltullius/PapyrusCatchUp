@@ -415,11 +415,13 @@ namespace
             break;
         case SKSE::MessagingInterface::kPreLoadGame:
             gameplayReady.store(false);
+            VMCatchUp::NotifySaveGameTransition();
             NativePacing::Pause();
             ++session;
             break;
         case SKSE::MessagingInterface::kNewGame:
         case SKSE::MessagingInterface::kPostLoadGame: {
+            VMCatchUp::NotifySaveGameTransition();
             if (hooksInstalled) {
                 const bool ready = message->type == SKSE::MessagingInterface::kNewGame || message->data != nullptr;
                 MenuWatch::Sync();

@@ -97,6 +97,8 @@ namespace VMCatchUp
     bool Install(const Settings& settings, GateFn* gate);
 
     [[nodiscard]] bool Installed();
+    // Call at pre-load and on every post-load or new-game message, including failed loads.
+    void NotifySaveGameTransition();
     // Call when a save finishes loading, a new game starts or a loading screen closes. Extra cycles
     // wait out the script burst that follows.
     void NotifyGameLoaded();

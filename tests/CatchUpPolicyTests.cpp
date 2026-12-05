@@ -182,6 +182,54 @@ namespace
 
 int main()
 {
+    constexpr std::uint64_t frameLoad = 41;
+    Check(CatchUpPolicy::SameLoadGeneration(frameLoad, frameLoad),
+        "A queue operation may use marks from the current load");
+    Check(!CatchUpPolicy::SameLoadGeneration(frameLoad, frameLoad + 1),
+        "An in-flight pop, dispatch check or carried snapshot must stop using older load marks");
+    Check(CatchUpPolicy::MayStartExtraCycle(true, frameLoad, frameLoad),
+        "An open gate with the same load generation permits the next cycle");
+    Check(!CatchUpPolicy::MayStartExtraCycle(false, frameLoad, frameLoad),
+        "A gate that closes between cycles stops the frame");
+    Check(!CatchUpPolicy::MayStartExtraCycle(true, frameLoad, frameLoad + 1),
+        "A load notification stops the frame even if the gameplay gate is open");
+    constexpr CatchUpPolicy::LoadGenerations frame{ frameLoad, 7 };
+    constexpr CatchUpPolicy::LoadGenerations cellLoad{ frame.marks + 1, frame.saveGame };
+    constexpr CatchUpPolicy::LoadGenerations preLoad{ frame.marks, frame.saveGame + 1 };
+    Check(CatchUpPolicy::MayRestoreQueueOrder(false, frame, frame),
+        "The queue may be restored before the engine completes a freeze");
+    Check(CatchUpPolicy::MayRestoreQueueOrder(false, frame, cellLoad),
+        "A loading screen clears marks but preserves the queue to restore");
+    Check(!CatchUpPolicy::MayRestoreQueueOrder(true, frame, frame),
+        "A completely frozen VM keeps its queue intact");
+    Check(!CatchUpPolicy::MayRestoreQueueOrder(false, frame, preLoad),
+        "A save load invalidates restoration before any marks are cleared");
+
+    const auto ready = CatchUpPolicy::DecideExtraBatch(false, true, true, false, 0, frame, frame);
+    Check(ready.mayRun && !ready.gateClosed && !ready.frozenStop,
+        "An enabled cycle with a restored queue and open gate dispatches its waiting tasklets");
+    const auto disabled = CatchUpPolicy::DecideExtraBatch(true, true, true, false, 0, frame, frame);
+    Check(!disabled.mayRun && !disabled.gateClosed && !disabled.frozenStop,
+        "A disabled cycle drops the remaining credit");
+    for (const auto current : { cellLoad, preLoad }) {
+        const auto changed = CatchUpPolicy::DecideExtraBatch(false, true, true, false, 0, frame, current);
+        Check(!changed.mayRun && !changed.gateClosed && !changed.frozenStop,
+            "Either load generation alone prevents a batch and drops the remaining credit");
+    }
+    const auto unrestored = CatchUpPolicy::DecideExtraBatch(false, false, true, false, 0, frame, frame);
+    Check(!unrestored.mayRun && unrestored.frozenStop, "Refused restoration counts as a frozen stop");
+    const auto requested = CatchUpPolicy::DecideExtraBatch(false, true, true, true, 0, frame, frame);
+    Check(!requested.mayRun && requested.frozenStop, "A freeze request counts even after successful restoration");
+    for (const auto state : { 1u, 2u }) {
+        const auto frozen = CatchUpPolicy::DecideExtraBatch(false, true, true, false, state, frame, frame);
+        Check(!frozen.mayRun && frozen.frozenStop, "Both internal freeze states stop a batch after the request clears");
+    }
+    const auto closed = CatchUpPolicy::DecideExtraBatch(false, true, false, false, 0, frame, frame);
+    Check(!closed.mayRun && closed.gateClosed && !closed.frozenStop, "A closed gate resets the policy at the batch check");
+    const auto closedAndFrozen = CatchUpPolicy::DecideExtraBatch(true, false, false, true, 1, frame, preLoad);
+    Check(!closedAndFrozen.mayRun && closedAndFrozen.gateClosed && closedAndFrozen.frozenStop,
+        "A closed gate and a frozen stop are both reported when their causes overlap");
+
     CatchUpPolicy policy(50.0, 4);
     Check(RunBusy(policy, 1000.0 / 60.0, 600) == 0, "60 FPS must not add cycles");
     Check(RunBusy(policy, 20.0, 600) == 0, "Exactly the target rate must not add cycles");
@@ -586,6 +634,20 @@ int main()
         constexpr QueueOrder::SkipCandidate latentReturn{ false, true, false, false };
         constexpr QueueOrder::SkipCandidate latentReturnMarked{ false, true, false, true };
         constexpr QueueOrder::SkipCandidate noStack{ true, false, false, true };
+
+        using QueueOrder::DecideSkipAction;
+        using QueueOrder::SkipAction;
+        using QueueOrder::Source;
+        Check(DecideSkipAction(waiting, false, Source::kOverflow) == SkipAction::kStop,
+            "A waiting overflow entry stays in overflow so later linked arrivals still precede it");
+        Check(DecideSkipAction(changeCall, false, Source::kOverflow) == SkipAction::kRun,
+            "A runnable overflow entry at the front runs through the stock pop");
+        Check(DecideSkipAction(waiting, false, Source::kLinked) == SkipAction::kMoveBehind,
+            "A waiting linked entry can still move behind");
+        Check(DecideSkipAction(changeCall, true, Source::kLinked) == SkipAction::kMoveBehind,
+            "A linked change call still stays behind a waiting call");
+        Check(DecideSkipAction(noStack, false, Source::kLinked) == SkipAction::kStop,
+            "A stackless linked entry stops the drain");
 
         Check(!QueueOrder::MayRunInSkipCycle(waiting, false) && !QueueOrder::MayRunInSkipCycle(waitingRead, false) &&
                   !QueueOrder::MayRunInSkipCycle(noStack, false) && !QueueOrder::MayRunInSkipCycle(noStack, true),

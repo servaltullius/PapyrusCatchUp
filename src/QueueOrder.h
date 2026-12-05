@@ -19,6 +19,9 @@ namespace QueueOrder
         bool verifiedRead{};
     };
 
+    enum class Source { kLinked, kOverflow };
+    enum class SkipAction { kRun, kMoveBehind, kStop };
+
     // Whether the message now at the front of the native-call queue may run during a skip-rule
     // extra cycle. While no waiting call has been moved behind yet (`overtaking == false`), the
     // front runs in stock order under the normal accelerate rule. Once at least one waiting call
@@ -31,6 +34,19 @@ namespace QueueOrder
             return false;
         }
         return !overtaking || (candidate.isCall && candidate.verifiedRead);
+    }
+
+    // Only the linked queue can rotate. Promoting a waiting overflow entry to the list would put
+    // it ahead of later linked arrivals that the stock pop would take first.
+    [[nodiscard]] constexpr SkipAction DecideSkipAction(SkipCandidate candidate, bool overtaking, Source source) noexcept
+    {
+        if (MayRunInSkipCycle(candidate, overtaking)) {
+            return SkipAction::kRun;
+        }
+        if (candidate.hasStack && source == Source::kLinked) {
+            return SkipAction::kMoveBehind;
+        }
+        return SkipAction::kStop;
     }
 
     // `queued`: the calls as they stand in the queue after the cycle, by key. `moved`: the calls the

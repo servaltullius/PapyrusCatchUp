@@ -282,9 +282,18 @@ namespace
     Clock::time_point pausedUntil{};
     // Written by the load message without stateLock, which the hook holds while it waits for jobs.
     std::atomic<Clock::rep> loadedAt{ 0 };
+    std::atomic<std::uint64_t> loadGeneration{};
+    // A loading screen clears marks, but only a save load or a new game can replace the queue.
+    std::atomic<std::uint64_t> saveGameGeneration{};
     Clock::rep appliedLoad{ 0 };
+    bool frozenRestoreReported{};
     std::atomic_bool cyclesAllowed{ true };
     bool installed{};
+
+    CatchUpPolicy::LoadGenerations ReadLoadGenerations()
+    {
+        return { loadGeneration.load(std::memory_order_acquire), saveGameGeneration.load(std::memory_order_acquire) };
+    }
 
     // Decides which queued script calls an extra cycle may run. Two modes:
     //
@@ -535,6 +544,7 @@ namespace
         std::unordered_map<std::string, std::uint64_t> blockerCounts;
 
         thread_local bool inExtraCycle{};
+        thread_local std::uint64_t extraCycleLoad{};
         thread_local bool blockedInCycle{};
         // Skip rule: scripts whose waiting/non-read call this extra cycle moved behind the
         // others. `movedBehind` preserves move order for RestoreQueueOrder; `movedBehindSet`
@@ -550,6 +560,11 @@ namespace
         thread_local std::optional<RE::VMStackID> taskletStack;
         // Census only: "class.name" of the native that made `prepared` a change.
         thread_local std::string preparedBy;
+
+        bool ExtraCycleLoadIsCurrent()
+        {
+            return CatchUpPolicy::SameLoadGeneration(extraCycleLoad, loadGeneration.load(std::memory_order_acquire));
+        }
 
         void Record(std::uintptr_t call, const char* name)
         {
@@ -583,6 +598,7 @@ namespace
 
         void RecordCarried()
         {
+            const auto snapshotLoad = loadGeneration.load(std::memory_order_acquire);
             auto* vm = VirtualMachine::GetSingleton();
             std::vector<RE::VMStackID> waiting;
             if (vm) {
@@ -599,6 +615,10 @@ namespace
                 }
             }
             const std::lock_guard guard(lock);
+            // A load can reset the carried marks between taking and publishing the snapshot.
+            if (!CatchUpPolicy::SameLoadGeneration(snapshotLoad, loadGeneration.load(std::memory_order_acquire))) {
+                return;
+            }
             carried.clear();
             carried.insert(waiting.begin(), waiting.end());
         }
@@ -962,6 +982,10 @@ namespace
             bool violated = false;
             {
                 const std::lock_guard guard(lock);
+                // The load notification publishes its generation before resetting these marks.
+                if (!ExtraCycleLoadIsCurrent()) {
+                    return;
+                }
                 if (mode == Mode::kCarried) {
                     violated = MustWaitLocked(stack);
                     carried.erase(stack->stackID);  // its next call waits for the next frame
@@ -976,7 +1000,7 @@ namespace
                     violated = !QueueOrder::MayRunInSkipCycle(candidate, overtaking);
                 }
             }
-            if (!violated) {
+            if (!violated || !ExtraCycleLoadIsCurrent()) {
                 return;
             }
             // The message the engine took is not the front that was judged, so the queue premise no
@@ -1103,19 +1127,25 @@ namespace
         // last overflow entry. Caller holds funcQueueLock, as the drain does while it pops. Under that
         // lock the list pop cannot fail while the list has entries, and the stock pop takes the newest
         // overflow entry only when the list is empty.
-        const Message* PeekFront(VirtualMachine* vm)
+        struct QueueFront
+        {
+            const Message* message;
+            QueueOrder::Source source;
+        };
+
+        QueueFront PeekFront(VirtualMachine* vm)
         {
             if (vm->funcMsgQueue.head) {
-                return reinterpret_cast<const Message*>(vm->funcMsgQueue.head->elem);
+                return { reinterpret_cast<const Message*>(vm->funcMsgQueue.head->elem), QueueOrder::Source::kLinked };
             }
             const auto count = vm->overflowFuncMsgs.size();
-            return count != 0 ? &vm->overflowFuncMsgs[count - 1] : nullptr;
+            return { count != 0 ? &vm->overflowFuncMsgs[count - 1] : nullptr, QueueOrder::Source::kOverflow };
         }
 
         // Caller holds funcQueueLock.
         Front FrontState(VirtualMachine* vm)
         {
-            const auto* front = PeekFront(vm);
+            const auto* front = PeekFront(vm).message;
             if (!front) {
                 if (queueCallReturn != 0 && hasPendingQueue.load(std::memory_order_acquire)) {
                     const std::lock_guard guard(lock);
@@ -1171,9 +1201,7 @@ namespace
             }
             const auto* taken = scratch->stack.get();
             const bool expected = taken && taken->stackID == id;
-            // The pop has just given a node of the linked queue back, or the linked queue is empty,
-            // so the push finds a free node. The overflow array would hand the message out in the
-            // wrong place: the stock pop takes that array from its end.
+            // The pop has just freed a linked queue node, so the push finds a place for the call.
             const bool linked = PushBack(vm, *scratch);
             scratch->stack.reset();
             scratch->funcQuery.reset();
@@ -1201,14 +1229,14 @@ namespace
         // with the waiting call is preserved. RestoreQueueOrder puts all moved calls back in front
         // afterwards.
         //
-        // A moved call goes to the end of the linked queue, in front of the overflow array. A cycle
-        // therefore reaches the calls of the linked queue only, at most the 1,024 its node pool holds
-        // (VirtualMachine::funcMsgPool), which also bounds the pops and pushes of one cycle; calls in
-        // the overflow array run when the stock drain gets to them. AnyState looks at the same calls.
+        // A moved call goes to the end of the linked queue, in front of the overflow array. When
+        // the linked queue is empty, eligible overflow entries run by stock pop order. A waiting
+        // overflow entry stays there so a later linked arrival still precedes it. AnyState looks
+        // at the same calls.
         bool PopSkippingBlocked(PopFn* original, VirtualMachine* vm, Message* out)
         {
             for (;;) {
-                const auto* front = PeekFront(vm);
+                const auto [front, source] = PeekFront(vm);
                 if (!front) {
                     return false;
                 }
@@ -1217,17 +1245,26 @@ namespace
                     return false;  // a message that cannot be identified, or once around the queue
                 }
                 const bool overtaking = !movedBehind.empty();
-                bool mayRun = false;
+                QueueOrder::SkipAction action;
                 {
                     const std::lock_guard guard(lock);
                     const auto candidate = MakeSkipCandidateLocked(*front);
-                    mayRun = QueueOrder::MayRunInSkipCycle(candidate, overtaking);
-                    if (!mayRun) {
+                    action = QueueOrder::DecideSkipAction(candidate, overtaking, source);
+                    if (action != QueueOrder::SkipAction::kRun) {
                         CountBlockedLocked(stack, overtaking && !candidate.mustWait);
                     }
                 }
-                if (mayRun) {
+                // Recheck after taking the marks lock: a load could have reset the marks while
+                // the cycle was waiting for it, or between two moves in this loop.
+                if (!ExtraCycleLoadIsCurrent()) {
+                    return false;
+                }
+                if (action == QueueOrder::SkipAction::kRun) {
                     return original(vm, out);
+                }
+                if (action == QueueOrder::SkipAction::kStop) {
+                    blockedInCycle = true;
+                    return false;
                 }
                 if (!MoveFrontBehind(original, vm, out, stack->stackID)) {
                     return false;
@@ -1265,6 +1302,8 @@ namespace
             rebuildTaken.clear();
             rebuildKeys.clear();
             Message scratch{};
+            // Update holds frozenStacksLock across the stock drain, which holds funcQueueLock
+            // across pop. A chained pop hook runs under those same two locks during a rebuild.
             while (vm->funcMsgQueue.head && originalFirstPop(vm, &scratch)) {
                 const auto* stack = scratch.stack.get();
                 rebuildKeys.push_back(stack ? std::uint64_t{ stack->stackID } : noStack);
@@ -1291,13 +1330,21 @@ namespace
         // calls that were queued while the cycle ran (by a native it executed, or by another thread)
         // stand between them; the linked queue is then rebuilt, so that the calls that had to wait
         // keep the places they had among themselves and before everything that came later. Only the
-        // calls the cycle ran have overtaken them. Takes funcQueueLock.
-        void RestoreQueueOrder(VirtualMachine* vm)
+        // calls the cycle ran have overtaken them. Save and stack dump require full freeze, and
+        // Update can complete the freeze only under frozenStacksLock. Take frozenStacksLock
+        // before funcQueueLock, as Update does. The loader fills the new queue under funcQueueLock,
+        // so check for a save-game transition after acquiring it. Cell loads keep the same queue.
+        bool RestoreQueueOrder(VirtualMachine* vm, CatchUpPolicy::LoadGenerations frameLoad)
         {
-            if (movedBehind.empty()) {
-                return;
-            }
+            RE::BSSpinLockGuard freezeGuard(vm->frozenStacksLock);
             RE::BSSpinLockGuard guard(vm->funcQueueLock);
+            const bool completelyFrozen = vm->freezeState == VirtualMachine::FreezeState::kFrozen;
+            if (!CatchUpPolicy::MayRestoreQueueOrder(completelyFrozen, frameLoad, ReadLoadGenerations())) {
+                return false;
+            }
+            if (movedBehind.empty()) {
+                return true;
+            }
             bool inFront = true;
             const auto* node = vm->funcMsgQueue.head;
             for (const auto id : movedBehind) {
@@ -1312,14 +1359,18 @@ namespace
                 RebuildLinkedQueue(vm);
                 orderRebuilds.fetch_add(1, std::memory_order_relaxed);
             }
-            movedBehind.clear();
-            movedBehindSet.clear();
+            return true;
         }
 
         bool PopChecked(PopFn* original, VirtualMachine* vm, Message* out)
         {
             if (!inExtraCycle) {
                 return original(vm, out);
+            }
+            // Stop at the first pop that observes the notification. A pop that passed its last
+            // check can still run or move one call using the old marks.
+            if (!ExtraCycleLoadIsCurrent()) {
+                return false;
             }
             if (disabled.load(std::memory_order_relaxed)) {
                 blockedInCycle = true;
@@ -1332,7 +1383,7 @@ namespace
                 blockedInCycle = true;
                 return false;
             }
-            return original(vm, out);
+            return ExtraCycleLoadIsCurrent() && original(vm, out);
         }
 
         // Skip rule (read-only overtake): whether a call may run that an extra cycle can get to,
@@ -1344,27 +1395,29 @@ namespace
         {
             const std::lock_guard guard(lock);
             if (!vm->funcMsgQueue.head) {
-                const auto count = vm->overflowFuncMsgs.size();
-                if (count == 0) {
+                const auto [front, source] = PeekFront(vm);
+                if (!front) {
                     if (!pendingReadCall.empty()) {
                         pendingReadCall.clear();
                         SyncPendingQueueFlagLocked();
                     }
                     return Front::kEmpty;
                 }
-                const auto candidate = MakeSkipCandidateLocked(vm->overflowFuncMsgs[count - 1]);
-                return QueueOrder::MayRunInSkipCycle(candidate, false) ? Front::kMayRun : Front::kMustWait;
+                const auto action = QueueOrder::DecideSkipAction(MakeSkipCandidateLocked(*front), false, source);
+                return action == QueueOrder::SkipAction::kRun ? Front::kMayRun : Front::kMustWait;
             }
-            bool first = true;
+            bool overtaking = false;
             for (const auto* node = vm->funcMsgQueue.head; node; node = node->next) {
                 const auto& message = *reinterpret_cast<const Message*>(node->elem);
-                if (!message.stack.get()) {
-                    break;
-                }
-                if (QueueOrder::MayRunInSkipCycle(MakeSkipCandidateLocked(message), !first)) {
+                const auto action = QueueOrder::DecideSkipAction(MakeSkipCandidateLocked(message), overtaking,
+                    QueueOrder::Source::kLinked);
+                if (action == QueueOrder::SkipAction::kRun) {
                     return Front::kMayRun;
                 }
-                first = false;
+                if (action == QueueOrder::SkipAction::kStop) {
+                    break;
+                }
+                overtaking = true;
             }
             return Front::kMustWait;
         }
@@ -1673,11 +1726,30 @@ namespace
         std::uint32_t tasklets;
     };
 
-    Pending ReadPending(VirtualMachine* vm)
+    bool FreezeRequested(RE::SkyrimVM* skyrimVM)
     {
-        // TasksToJobs, the native-call drain and every gameplay push take this lock.
+        const auto& data = skyrimVM->GetVMRuntimeData();
+        RE::BSSpinLockGuard guard(data.frozenLock);
+        // The engine writes only the low byte of this CommonLib field.
+        return static_cast<std::uint8_t>(data.isFrozen) != 0;
+    }
+
+    std::uint32_t ReadStackFreezeState(VirtualMachine* vm)
+    {
+        RE::BSSpinLockGuard guard(vm->frozenStacksLock);
+        return vm->freezeState.underlying();
+    }
+
+    std::optional<Pending> ReadPending(RE::SkyrimVM* skyrimVM, VirtualMachine* vm)
+    {
+        // Check the request and VM state separately so the freeze locks never nest here.
+        if (FreezeRequested(skyrimVM) || ReadStackFreezeState(vm) != 0) {
+            return std::nullopt;
+        }
+        // Gameplay and save/load serialize native-call queue operations with this lock. Load
+        // teardown can still clear the tasklet count before taking it.
         RE::BSSpinLockGuard guard(vm->funcQueueLock);
-        return { Chain::PendingState(vm), vm->vmTasks.size() };
+        return Pending{ Chain::PendingState(vm), vm->vmTasks.size() };
     }
 
     // What the extra cycles of the current frame ran, kept until the frame ends so that a frame
@@ -1698,8 +1770,8 @@ namespace
     std::vector<CycleRecord> frameCycles;
     std::vector<FunctionRef> frameFunctions;
 
-    // The tasklets waiting for the next TasksToJobs, and for each the function its stack runs next
-    // (the top frame). They have not started, so their stacks do not change under funcQueueLock.
+    // The tasklets waiting for TasksToJobs, and for each the function its stack runs next (the top
+    // frame). The freeze wait loop's UpdateTasklets can still consume these without funcQueueLock.
     std::uint32_t TakeWaitingTasklets(VirtualMachine* vm)
     {
         RE::BSSpinLockGuard guard(vm->funcQueueLock);
@@ -1741,19 +1813,6 @@ namespace
         } catch (...) {
             // A report line is not worth anything that could go wrong in the game's VM job.
         }
-    }
-
-    bool Frozen(RE::SkyrimVM* skyrimVM, VirtualMachine* vm)
-    {
-        auto& data = skyrimVM->GetVMRuntimeData();
-        {
-            RE::BSSpinLockGuard guard(data.frozenLock);
-            if (data.isFrozen != 0) {
-                return true;
-            }
-        }
-        RE::BSSpinLockGuard guard(vm->frozenStacksLock);
-        return vm->freezeState.underlying() != 0;
     }
 
     float PassBudget()
@@ -1890,11 +1949,20 @@ namespace
         }
     }
 
+    void HandleMidFrameGateClose()
+    {
+        ++stats.gateCloses;
+        ReportClosedGate(Clock::now());
+        policy.Reset();
+        previousCycle = {};
+    }
+
     // Returns whether the hooks collect during the next frame: the gate is open and the smoothed
     // frame rate is below the engage rate. Only a frame they collected in may run extra cycles, so
     // above the engage rate every hook passes its call straight through.
     bool RunExtraCycles(JobList* jobs)
     {
+        const auto frameLoad = ReadLoadGenerations();
         const std::lock_guard lock(stateLock);
         const auto now = Clock::now();
         const auto last = std::exchange(previousCycle, now);
@@ -1970,9 +2038,8 @@ namespace
             return false;
         }
 
-        // Checked before anything reads the queue: the engine empties and reloads it without
-        // funcQueueLock when it drops or loads the VM's running data (IDs 104834, 104896).
-        if (Frozen(skyrimVM, vm)) {
+        auto pending = ReadPending(skyrimVM, vm);
+        if (!pending) {
             policy.DropCredit();
             ++stats.frozenStops;
             MaybeLog(now);
@@ -1982,22 +2049,16 @@ namespace
         // An extra cycle starts only when the call at the front of the queue may run. Otherwise its
         // Update would run no call, and the cycle would only repeat the VM's housekeeping stages and
         // continue tasklets that are waiting for the next frame.
-        auto pending = ReadPending(vm);
-        if (pending.front != Chain::Front::kMayRun || !cyclesAllowed.load(std::memory_order_relaxed)) {
+        if (pending->front != Chain::Front::kMayRun || !cyclesAllowed.load(std::memory_order_relaxed)) {
             policy.Idle();
-            ++(pending.front == Chain::Front::kMustWait ? stats.blockedSkips : stats.idleStops);
+            ++(pending->front == Chain::Front::kMustWait ? stats.blockedSkips : stats.idleStops);
             MaybeLog(now);
             return engaged;
         }
 
-        // The loop below runs at least one extra cycle (allowed > 0, and its first pass checks
-        // nothing). The start line is written before it, so that a crash inside that cycle still
-        // finds it in the log; the time the write took is left out of the frame's extra time.
-        const auto reportStart = Clock::now();
-        ReportStretchStart(now, intervalMS);
-        const auto reportTime = Clock::now() - reportStart;
+        Clock::duration reportTime{};
         const float passBudget = PassBudget();
-        const auto deadline = now + reportTime + std::chrono::duration_cast<Clock::duration>(
+        auto deadline = now + std::chrono::duration_cast<Clock::duration>(
             std::chrono::duration<double, std::milli>(settings.maxExtraMS));
         // Releases the references to the function objects the frame's batches ran on any exit path.
         struct FrameRecordGuard
@@ -2009,6 +2070,7 @@ namespace
             }
         } clearFrameRecords;
         unsigned ran = 0;
+        bool interrupted = false;
         while (ran < allowed) {
             if (ran > 0) {
                 if (Clock::now() >= deadline) {
@@ -2016,21 +2078,48 @@ namespace
                     break;
                 }
                 // A save or load can begin while the frame is running.
-                if (Frozen(skyrimVM, vm)) {
+                pending = ReadPending(skyrimVM, vm);
+                if (!pending) {
                     policy.DropCredit();
                     ++stats.frozenStops;
+                    interrupted = true;
                     break;
                 }
-                pending = ReadPending(vm);
-                if (pending.front != Chain::Front::kMayRun) {
+                if (pending->front != Chain::Front::kMayRun) {
                     // Nothing queued, or the front call and every call behind it wait for the next
                     // stock update, as without the plugin.
                     policy.Idle();
-                    ++(pending.front == Chain::Front::kMustWait ? stats.blockedStops : stats.idleStops);
+                    ++(pending->front == Chain::Front::kMustWait ? stats.blockedStops : stats.idleStops);
                     break;
                 }
             }
-            stats.leftoverTasklets += pending.tasklets;
+            const bool cycleGateOpen = gameplayGate();
+            if (!CatchUpPolicy::MayStartExtraCycle(cycleGateOpen, frameLoad.marks, loadGeneration.load(std::memory_order_acquire))) {
+                if (!cycleGateOpen) {
+                    HandleMidFrameGateClose();
+                } else {
+                    policy.DropCredit();
+                }
+                if (ran == 0) {
+                    MaybeLog(now);
+                    return false;
+                }
+                interrupted = true;
+                break;
+            }
+            if (ran > 0 && Clock::now() >= deadline) {
+                ++stats.timeStops;
+                break;
+            }
+            if (ran == 0) {
+                // Keep the start line even if the first cycle crashes, without charging its write
+                // time to the extra work.
+                const auto reportStart = Clock::now();
+                ReportStretchStart(now, intervalMS);
+                reportTime = Clock::now() - reportStart;
+                deadline += reportTime;
+            }
+            stats.leftoverTasklets += pending->tasklets;
             // The VM half of the stock job in its order: Update, TasksToJobs, submit, wait, reset.
             // SkyrimVM's timer and event queues (Utility.Wait, OnUpdate, LOS) stay once per frame.
             // Each Update stage stops after the call that uses up its share of this budget, so the
@@ -2038,6 +2127,7 @@ namespace
             const double leftMS = std::chrono::duration<double, std::milli>(deadline - Clock::now()).count();
             const float budget = std::max(minimumUpdateMS, std::min(passBudget, static_cast<float>(leftMS)));
             const auto updateStart = Clock::now();
+            Chain::extraCycleLoad = frameLoad.marks;
             Chain::inExtraCycle = true;
             Chain::blockedInCycle = false;
             Chain::movedBehind.clear();
@@ -2051,7 +2141,10 @@ namespace
             }
             vm->Update(budget);
             Chain::inExtraCycle = false;
-            Chain::RestoreQueueOrder(vm);
+            const bool hadMovedCalls = !Chain::movedBehind.empty();
+            const bool queueRestored = Chain::RestoreQueueOrder(vm, frameLoad);
+            Chain::movedBehind.clear();
+            Chain::movedBehindSet.clear();
             const bool blocked = Chain::blockedInCycle;
             const auto updateEnd = Clock::now();
             const double updateMS = std::chrono::duration<double, std::milli>(updateEnd - updateStart).count();
@@ -2060,7 +2153,22 @@ namespace
             ++ran;
             const auto firstFunction = frameFunctions.size();
             CycleRecord record{ updateMS, 0.0, 0, firstFunction, 0 };
-            if (const auto tasklets = TakeWaitingTasklets(vm); tasklets != 0) {
+            const auto checkBatch = [&] {
+                const bool freezeRequested = FreezeRequested(skyrimVM);
+                const auto freezeState = ReadStackFreezeState(vm);
+                const bool gateOpen = gameplayGate();
+                return CatchUpPolicy::DecideExtraBatch(Chain::disabled.load(std::memory_order_relaxed),
+                    queueRestored, gateOpen, freezeRequested, freezeState, frameLoad, ReadLoadGenerations());
+            };
+            // Check before looking at vmTasks and again after the snapshot may have waited for
+            // funcQueueLock. This narrows the race with the freeze wait loop, which can still
+            // start UpdateTasklets without funcQueueLock between the check and the handoff.
+            auto batch = checkBatch();
+            const auto tasklets = batch.mayRun ? TakeWaitingTasklets(vm) : 0;
+            if (tasklets != 0) {
+                batch = checkBatch();
+            }
+            if (batch.mayRun && tasklets != 0) {
                 vm->TasksToJobs(*jobs);
                 reinterpret_cast<SubmitFn*>(submitAddress)(jobs, nullptr, 0);
                 waitAddress(jobs);
@@ -2075,21 +2183,36 @@ namespace
                 record.batchMS = batchMS;
                 record.tasklets = tasklets;
             }
+            if (!batch.mayRun) {
+                frameFunctions.resize(firstFunction);
+            }
             record.functions = frameFunctions.size() - firstFunction;
             if (frameCycles.size() < frameCycles.capacity()) {
                 frameCycles.push_back(record);
             }
-            if (Chain::disabled.load(std::memory_order_relaxed)) {
-                // A rule violation in this cycle turned extra cycles off; it is counted as a
-                // violation, not as a stop the rule asked for.
-                policy.DropCredit();
+            if (blocked) {
+                ++stats.blockedStops;
+            }
+            if (!batch.mayRun) {
+                // The update ran and used credit. The plugin submits no extra batch for it.
+                if (batch.frozenStop) {
+                    ++stats.frozenStops;
+                }
+                if (!queueRestored && hadMovedCalls && !std::exchange(frozenRestoreReported, true)) {
+                    SKSE::log::warn("VM catch-up: queue order could not be restored because the VM froze or a save-game transition was reported");
+                }
+                if (batch.gateClosed) {
+                    HandleMidFrameGateClose();
+                } else {
+                    policy.DropCredit();
+                }
+                interrupted = true;
                 break;
             }
             if (blocked) {
                 // A call that may not run in this frame reached the front; it and every call behind
                 // it wait for the next stock update, as without the plugin.
                 policy.Idle();
-                ++stats.blockedStops;
                 break;
             }
             // Otherwise the next pass looks at the front again before it starts another cycle.
@@ -2124,7 +2247,7 @@ namespace
             return false;
         }
         MaybeLog(end);
-        return engaged && !paused;
+        return engaged && !paused && !interrupted;
     }
 
     void ResetGameplayJobs(JobList* jobs)
@@ -2220,10 +2343,17 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
     return true;
 }
 
+void VMCatchUp::NotifySaveGameTransition()
+{
+    saveGameGeneration.fetch_add(1, std::memory_order_release);
+}
+
 void VMCatchUp::NotifyGameLoaded()
 {
     // Nonzero even at the clock's epoch, so a load is never mistaken for "no load yet".
     loadedAt.store(std::max<Clock::rep>(Clock::now().time_since_epoch().count(), 1), std::memory_order_release);
+    // Publish the new generation before clearing the marks that the current frame relies on.
+    loadGeneration.fetch_add(1, std::memory_order_release);
     Chain::Reset();
 }
 

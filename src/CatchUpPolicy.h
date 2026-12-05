@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 // Decides how many extra gameplay VM cycles a frame may run so the VM keeps a
 // target cycle rate when the game runs below the engage frame rate.
@@ -44,6 +45,45 @@ public:
     // running 20% above the engage rate. Starting at the engage interval itself would let one more
     // slow frame engage.
     static constexpr double startMargin = 1.2;
+
+    [[nodiscard]] static constexpr bool SameLoadGeneration(std::uint64_t expected,
+        std::uint64_t current) noexcept
+    {
+        return expected == current;
+    }
+
+    [[nodiscard]] static constexpr bool MayStartExtraCycle(bool gateOpen, std::uint64_t frameLoad,
+        std::uint64_t currentLoad) noexcept
+    {
+        return gateOpen && SameLoadGeneration(frameLoad, currentLoad);
+    }
+
+    struct LoadGenerations
+    {
+        std::uint64_t marks;
+        std::uint64_t saveGame;
+    };
+
+    [[nodiscard]] static constexpr bool MayRestoreQueueOrder(bool completelyFrozen,
+        LoadGenerations frame, LoadGenerations current) noexcept
+    {
+        return !completelyFrozen && frame.saveGame == current.saveGame;
+    }
+
+    struct BatchDecision
+    {
+        bool mayRun;
+        bool gateClosed;
+        bool frozenStop;
+    };
+
+    [[nodiscard]] static constexpr BatchDecision DecideExtraBatch(bool disabled, bool queueRestored,
+        bool gateOpen, bool freezeRequested, std::uint32_t freezeState, LoadGenerations frame, LoadGenerations current) noexcept
+    {
+        const bool frozenStop = !queueRestored || freezeRequested || freezeState != 0;
+        const bool sameLoad = frame.marks == current.marks && frame.saveGame == current.saveGame;
+        return { !disabled && gateOpen && !frozenStop && sameLoad, !gateOpen, frozenStop };
+    }
 
     CatchUpPolicy() = default;
 
