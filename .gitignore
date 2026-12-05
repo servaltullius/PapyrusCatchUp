@@ -1,5 +1,6 @@
 /.xmake/
 /build/
+/captures/
 /dist/
 /lib/
 __pycache__/

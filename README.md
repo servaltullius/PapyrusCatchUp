@@ -527,7 +527,9 @@ xmake run catchup_policy_tests
 
 [실행 확인 기록 (11-11)](verification/Release-Path-Check-2026-11-11.log)
 
-VM 따라잡기 비교는 `APBGameplayTrace`를 `APB_GAMEPLAY_TRACE=catchup-ab`로 실행합니다. `APB_CATCHUP_MODE`(`carried` 또는 `accelerate`)로 모드를, `APB_CATCHUP_TARGET`으로 목표 FPS를 바꿀 수 있습니다. `catchup-target`은 켠 상태에서 목표 50과 60을 번갈아 비교합니다. `catchup-direct`는 accelerate를 켠 채 태스크릿 직접 판정을 켬·끔으로 번갈아 비교하고, `APB_CATCHUP_DIRECT=0`(`run-catchup-ab.ps1 -Direct 0`)은 다른 모드에서 직접 판정을 끕니다. `python tests/analyze_wait_buckets.py <캡처 폴더> <프레임 ms>`는 장비 스택의 대기를 같은 프레임, 한 프레임, 두 프레임 이상으로 나눠 셉니다. `catchup-soak`은 화이트런 외부와 여관을 8번 오가며 장비 변경을 반복하고, `APB_CATCHUP_ON`으로 조건을 정합니다(`none` 미설치, `0` 설치만, `dry` 훅 수집만, `1` 추가 순환). `build/catchup/run-catchup-ab.ps1`과 `run-catchup-soak.ps1`이 이 실행을 감쌉니다. 퀘스트 시험용 `APBQuestProbe`(`xmake build APBQuestProbe`)는 `APB_QUEST_PROBE=survey`일 때 세이브를 차례로 불러와 퀘스트 단계를 기록합니다. `run-quest-survey.ps1`이 이 실행을 감싸며, `python tests/save_catalog.py <프로필 폴더> <세이브 또는 폴더>...`는 세이브의 플러그인 목록이 프로필에서 모두 켜져 있는지 확인합니다. 복제 프로필의 `[Papyrus]`에 `bEnableProfiling=1`이 필요합니다. `python tests/analyze_catchup_ab.py <캡처 폴더>`는 회차별 추가 순환과 해소 시간을, `python tests/analyze_gameplay_trace.py <캡처 폴더>`는 응답과 프레임타임을 집계합니다.
+Save93 장비 변경 비교는 `xmake build APBGameplayTrace`로 시험 DLL을 빌드한 뒤, PowerShell에서 `./tests/run-catchup-ab.ps1 -Prefix save93 -Preflight`로 준비 상태를 확인하고 같은 명령에서 `-Preflight`를 빼 실행합니다. 기본값은 30·42 FPS를 번갈아 두 번씩 측정하며, 목표 84 FPS·개입 50 FPS의 accelerate 모드에서 읽기 전용 추월을 켜고 Papyrus Tweaks의 네이티브 호출 가속은 끕니다. 게임 창을 앞에 두세요. 결과는 `captures/save93/`에 남습니다. `python tests/summarize_catchup_runs.py captures/save93`으로 전면 비율 95% 이상인 회차를 핸들러 수별로 비교합니다. `-TraceMode`로 다른 비교를 고릅니다(`catchup-target`은 켠 상태에서 목표 50과 60, `catchup-direct`는 태스크릿 직접 판정의 켬과 끔). 회차별 분석은 실행 폴더마다 `summary.txt`에 남습니다.
+
+`catchup-soak`은 화이트런 외부와 여관을 8번 오가며 장비 변경을 반복하고, `APB_CATCHUP_ON`으로 조건을 정합니다(`none` 미설치, `0` 설치만, `dry` 훅 수집만, `1` 추가 순환). 퀘스트 시험용 `APBQuestProbe`(`xmake build APBQuestProbe`)는 `APB_QUEST_PROBE=survey`일 때 세이브를 차례로 불러와 퀘스트 단계를 기록합니다. 이 실행을 감싸던 `run-quest-survey.ps1`은 저장소에 없습니다. `python tests/save_catalog.py <프로필 폴더> <세이브 또는 폴더>...`는 세이브의 플러그인 목록이 프로필에서 모두 켜져 있는지 확인합니다. 복제 프로필의 `[Papyrus]`에 `bEnableProfiling=1`이 필요합니다.
 
 ## 인게임 비교
 
