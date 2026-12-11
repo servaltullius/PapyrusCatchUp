@@ -115,6 +115,92 @@ class CatchUpReports(unittest.TestCase):
         self.assertIn("extra cycles 3, extra calls 7", report)
         self.assertIn("0.400", report)
         self.assertNotIn("could not be read", report)
+        self.assertEqual(report.splitlines()[-4:-1], [
+            "  work timing from 2 report line(s) (6 counted frames): queue scan 0.0500 ms per frame "
+            "(carried only; 0 in accelerate), longest 0.120 ms, longest queue 18, longest overflow 2; "
+            "frame-end work 0.1500 ms per frame, longest 0.450 ms",
+            "  longest counted frame 30.000 ms, gaps over 1 s left out of the frame totals 2 (longest 1250.000 ms)",
+            "  longest queue scan in PapyrusCatchUp-work-timing.log at [18:58:31.974], "
+            "longest frame-end work in PapyrusCatchUp-work-timing.log at [18:58:31.974]",
+        ])
+
+    def test_release_summary_with_mixed_work_timing(self):
+        log = Path(self.temp.name) / "PapyrusCatchUp-mixed.log"
+        log.write_text(
+            "[18:59:00.000] [45536] [I] Loaded PapyrusCatchUp v0-3-2-1 on Skyrim 1-6-1170-0 (SKSE 02020080)\n"
+            "[18:59:00.500] [45536] [I] VM catch-up: frames=100 avg_frame_ms=25.00\n"
+            "[18:59:01.000] [45536] [I] VM catch-up: frames=8 avg_frame_ms=25.00 "
+            "scan_ms_per_frame=0.0200 max_scan_ms=0.090 max_scan_queue=28 max_scan_overflow=1 "
+            "frame_work_ms_per_frame=0.0800 max_frame_work_ms=0.400 max_frame_ms=50.000 long_gaps=1 max_gap_ms=1200.000\n"
+            "[18:59:02.000] [45536] [I] VM catch-up: frames=12 avg_frame_ms=25.00 "
+            "scan_ms_per_frame=0.0700 max_scan_ms=0.140 max_scan_queue=16 max_scan_overflow=4 "
+            "frame_work_ms_per_frame=0.1800 max_frame_work_ms=0.800 max_frame_ms=100.000 long_gaps=2 max_gap_ms=1400.000\n"
+            "[18:59:03.000] [45536] [I] VM catch-up: frames=5 avg_frame_ms=25.00 "
+            "scan_ms_per_frame=0.2000 max_scan_ms=0.990 max_scan_queue=20 max_scan_overflow=3 "
+            "frame_work_ms_per_frame=0.1000 max_frame_work_ms=0.600 max_frame_ms=120.000 long_gaps=3 max_gap_ms=2500.000\n"
+            "[18:59:04.000] [45536] [I] VM catch-up: frames=60 avg_frame_ms=25.00 "
+            "scan_ms_per_frame=9.0000 max_scan_ms=99.000 max_scan_queue=99 max_scan_overflow=99 "
+            "frame_work_ms_per_frame=9.0000 max_frame_work_ms=99.000 max_frame_ms=990.000 long_gaps=99\n",
+            encoding="utf-8",
+        )
+        report = run_script("summarize_play_logs.py", log)
+        # Scan: (8 * .0200 + 12 * .0700) / 20 = .0500. Work: (8 * .0800 + 12 * .1800) / 20 = .1400.
+        self.assertEqual(report, (
+            "1 log file(s)\n\n"
+            "plugin 0-3-2-1 on Skyrim 1-6-1170-0 (SKSE 02020080): 1 session(s), 4 report line(s), "
+            "1 line(s) of at most 5 frames kept out of the frame totals\n"
+            "  frames 180, average 25.00 ms, report lines averaging below 50 FPS: 4\n"
+            "  below the engage rate 0 (0.0%) (0 for logs before 0.3.2), engaged 0 (0.0%), "
+            "of those held after a load or an overrun 0\n"
+            "  extra cycles 0, extra calls 0, frames with nothing runnable 0, calls passed by the skip rule 0, "
+            "queue rebuilds 0\n"
+            "  longest extra time in a frame 0.000 ms, overrun pauses 0, guard violations 0, warnings 0\n"
+            "  work timing from 3 report line(s) (20 counted frames): queue scan 0.0500 ms per frame "
+            "(carried only; 0 in accelerate), longest 0.990 ms, longest queue 28, longest overflow 4; "
+            "frame-end work 0.1400 ms per frame, longest 0.800 ms\n"
+            "  longest counted frame 120.000 ms, gaps over 1 s left out of the frame totals 6 (longest 2500.000 ms)\n"
+            "  longest queue scan in PapyrusCatchUp-mixed.log at [18:59:03.000], "
+            "longest frame-end work in PapyrusCatchUp-mixed.log at [18:59:02.000]\n"
+            "  stretches of extra cycles started 0, stopped 0 (0 for logs before these lines existed)\n"
+        ))
+
+    def test_release_summary_without_work_timing(self):
+        log = Path(self.temp.name) / "PapyrusCatchUp-old.log"
+        log.write_text(
+            "[18:59:00.000] [45536] [I] Loaded PapyrusCatchUp v0-3-2-1 on Skyrim 1-6-1170-0 (SKSE 02020080)\n"
+            "[18:59:01.000] [45536] [I] VM catch-up: frames=10 avg_frame_ms=25.00 extra_cycles=5 extra_calls=7\n",
+            encoding="utf-8",
+        )
+        report = run_script("summarize_play_logs.py", log)
+        self.assertEqual(report, (
+            "1 log file(s)\n\n"
+            "plugin 0-3-2-1 on Skyrim 1-6-1170-0 (SKSE 02020080): 1 session(s), 1 report line(s)\n"
+            "  frames 10, average 25.00 ms, report lines averaging below 50 FPS: 1\n"
+            "  below the engage rate 0 (0.0%) (0 for logs before 0.3.2), engaged 0 (0.0%), "
+            "of those held after a load or an overrun 0\n"
+            "  extra cycles 5, extra calls 7, frames with nothing runnable 0, calls passed by the skip rule 0, "
+            "queue rebuilds 0\n"
+            "  longest extra time in a frame 0.000 ms, overrun pauses 0, guard violations 0, warnings 0\n"
+            "  stretches of extra cycles started 0, stopped 0 (0 for logs before these lines existed)\n"
+        ))
+
+    def test_release_summary_with_only_short_work_timing(self):
+        log = Path(self.temp.name) / "PapyrusCatchUp-short.log"
+        log.write_text(
+            "[18:59:01.000] [45536] [I] VM catch-up: frames=5 avg_frame_ms=25.00 "
+            "scan_ms_per_frame=0.0000 max_scan_ms=0.000 max_scan_queue=0 max_scan_overflow=0 "
+            "frame_work_ms_per_frame=0.0300 max_frame_work_ms=0.150 max_frame_ms=30.000 long_gaps=0 max_gap_ms=0.000\n",
+            encoding="utf-8",
+        )
+        report = run_script("summarize_play_logs.py", log)
+        self.assertEqual(report.splitlines()[-4:-1], [
+            "  work timing from 1 report line(s) (0 counted frames): queue scan n/a ms per frame "
+            "(carried only; 0 in accelerate), longest 0.000 ms, longest queue 0, longest overflow 0; "
+            "frame-end work n/a ms per frame, longest 0.150 ms",
+            "  longest counted frame 30.000 ms, gaps over 1 s left out of the frame totals 0 (longest 0.000 ms)",
+            "  longest queue scan in PapyrusCatchUp-short.log at [18:59:01.000], "
+            "longest frame-end work in PapyrusCatchUp-short.log at [18:59:01.000]",
+        ])
 
     def test_grouped_drain(self):
         # Supplying both the series and its first launch must count that launch once.
