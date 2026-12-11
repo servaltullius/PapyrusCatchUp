@@ -18,7 +18,7 @@ from test_catchup_summary import TRIALS, write_capture
 
 TESTS = Path(__file__).resolve().parent
 RUNNER = TESTS / "run-catchup-ab.ps1"
-LOCK_HELPER = Path(r"G:\TAKEALOOK\TOOLS\mo2-lock.ps1")
+LOCK_HELPER = Path(os.environ.get("MO2_LOCK_HELPER", r"G:\TAKEALOOK\TOOLS\mo2-lock.ps1"))
 PROFILE = "APB-CatchUp-Test"
 MODS = ("+APB CatchUp Test\n+Papyrus Tweaks NG 4.2.1\n-Papyrus Catch-Up 0.3.2\n"
         "-APB CatchUp Release Test\n-Adaptive Papyrus Budget 0.3.0\n+TAKEALOOK - MCM and INI\n")
@@ -338,6 +338,7 @@ try {
 LOCK_HELPER_FIXTURE = r"""
 $fixtureHelper = Join-Path $fixtureArgs.Mo2Root 'TOOLS\mo2-lock.ps1'
 $fixtureLockPath = Join-Path $fixtureArgs.Mo2Root '.mo2-lock.json'
+$fixtureLockEvents = Join-Path $env:FIXTURE_TEMP 'lock-events'
 function pwsh {
     # Run the unmodified helper against the fixture only, ignoring real game processes.
     $scriptIndex = [array]::IndexOf($args, '-File') + 1
@@ -346,17 +347,47 @@ function pwsh {
         $lockIndex -lt 1 -or $args[$lockIndex] -ne $fixtureLockPath) {
         throw 'Expected the fixture helper and an explicit fixture lock path.'
     }
+    $action = $args[$scriptIndex + 1]
+    $leaseIndex = [array]::IndexOf($args, '-LeaseMinutes')
+    $event = if ($leaseIndex -ge 0) { "$action $($args[$leaseIndex + 1])" } else { $action }
+    Add-Content -LiteralPath $fixtureLockEvents $event
+
     $processName = 'catchup-fixture-no-game'
-    if ($env:FIXTURE_LOCK_FAILURE -eq 'release' -and $args[$scriptIndex + 1] -eq 'release') {
+    if ($env:FIXTURE_LOCK_FAILURE -eq 'release' -and $action -eq 'release') {
         $processName = 'pwsh'
     }
-    & (Get-Command pwsh -CommandType Application).Source @args -ProcessNames $processName
+    if ($env:FIXTURE_LOCK_FAILURE -eq 'final-renew' -and $action -eq 'renew' -and $script:fixtureLaunched) {
+        & python -B -c 'import sys; print("fixture renew stderr", file=sys.stderr); sys.exit(1)'
+        return
+    }
+    $nativePwsh = (Get-Command pwsh -CommandType Application).Source
+    $noisyAcquire = $action -eq 'acquire' -and $env:FIXTURE_ACQUIRE_OUTPUT -eq 'noisy'
+    if ($noisyAcquire) { '{"lock":{"id":"earlier stdout line"}}' }
+    if ($action -eq 'acquire' -and $env:FIXTURE_ACQUIRE_OUTPUT -in 'invalid', 'invalid-other-owner') {
+        if ($env:FIXTURE_ACQUIRE_OUTPUT -eq 'invalid-other-owner') {
+            $args[[array]::IndexOf($args, '-Owner') + 1] = 'another runner'
+        }
+        $null = & $nativePwsh @args -ProcessNames $processName
+        '{invalid acquire JSON'
+        return
+    }
+    & $nativePwsh @args -ProcessNames $processName
+    if ($noisyAcquire) {
+        & python -B -c 'import sys; print("{fixture acquire stderr}", file=sys.stderr); sys.exit(int(sys.argv[1]))' $LASTEXITCODE
+    }
 }
 """
 
 LOCK_RUN_FIXTURE = r"""
 . $env:FIXTURE_RUNNER @fixtureArgs -Limits 30 -Repeat 1
+$fixtureRestore = ${function:Restore-Settings}
+function Restore-Settings([int]$WaitMinutes) {
+    Add-Content -LiteralPath $fixtureLockEvents "restore $WaitMinutes"
+    & $fixtureRestore $WaitMinutes
+}
 function Invoke-TraceLaunch($Run, $Limit, $Environment, $Hash) {
+    $script:fixtureLaunched = $true
+    Add-Content -LiteralPath $fixtureLockEvents 'launch'
     $null = New-Item -ItemType Directory -Path $Run
     if ([IO.File]::Exists($fixtureLockPath)) {
         Copy-Item -LiteralPath $fixtureLockPath -Destination (Join-Path $Run 'active-lock.json')
@@ -390,6 +421,7 @@ class CatchupRunnerTest(unittest.TestCase):
         self.temp = Path(fixture.name)
         self.tree = self.temp / "fixture"
         self.mo2 = self.tree / "MO2 with spaces"
+        self.lock_helper = self.mo2 / "TOOLS" / "mo2-lock.ps1"
         self.output = self.tree / "capture output"
         self.plugins = self.mo2 / "mods" / "APB CatchUp Test" / "SKSE" / "Plugins"
         self.plugins.mkdir(parents=True)
@@ -440,7 +472,8 @@ class CatchupRunnerTest(unittest.TestCase):
     def preflight(self, label=None, *, prefix="fixture", process="", output_root=None):
         before = snapshot(self.tree)
         args = dict(self.args, Prefix=prefix, OutputRoot=str(output_root or self.output))
-        result = self.shell("& $env:FIXTURE_RUNNER @fixtureArgs -Preflight\nexit $LASTEXITCODE",
+        fixture = LOCK_HELPER_FIXTURE if self.lock_helper.is_file() else ""
+        result = self.shell(fixture + "& $env:FIXTURE_RUNNER @fixtureArgs -Preflight\nexit $LASTEXITCODE",
                             args=args, process=process)
         self.assertEqual(before, snapshot(self.tree), "Preflight changed the fixture")
         if label is None:
@@ -1198,7 +1231,8 @@ if ($script:summaryWrites -ne 2 -or -not $game.CloseRequested -or -not $game.Has
         self.assertEqual(result.returncode, 0, result.stdout)
 
     def install_lock_helper(self):
-        self.lock_helper = self.mo2 / "TOOLS" / LOCK_HELPER.name
+        if not LOCK_HELPER.is_file():
+            self.skipTest(f"MO2 lock helper not found: {LOCK_HELPER}")
         self.lock_helper.parent.mkdir()
         shutil.copyfile(LOCK_HELPER, self.lock_helper)
         self.lock_path = self.mo2 / ".mo2-lock.json"
@@ -1211,10 +1245,10 @@ pwsh -NoProfile -NonInteractive -File $fixtureHelper @lockArguments -LockPath $f
 exit $LASTEXITCODE
 """, extra_env={"FIXTURE_LOCK_ARGUMENTS": json.dumps(arguments)})
 
-    def run_lock_fixture(self, *, prefix="fixture", failure=""):
+    def run_lock_fixture(self, *, prefix="fixture", failure="", acquire_output=""):
         write_capture(self.temp / f"shared-lock trace {prefix}", 30, TRIALS)
         return self.shell(LOCK_HELPER_FIXTURE + LOCK_RUN_FIXTURE, args=dict(self.args, Prefix=prefix),
-                          extra_env={"FIXTURE_LOCK_FAILURE": failure})
+                          extra_env={"FIXTURE_LOCK_FAILURE": failure, "FIXTURE_ACQUIRE_OUTPUT": acquire_output})
 
     def test_shared_lock_blocks_other_owner_before_backup(self):
         self.install_lock_helper()
@@ -1230,6 +1264,82 @@ exit $LASTEXITCODE
                 self.assertIn(detail, output)
         self.assertFalse(self.settings_backup.exists())
         self.assertEqual(snapshot(self.tree), before)
+
+    def test_preflight_rejects_active_shared_lock_with_same_owner(self):
+        self.install_lock_helper()
+        owner = f"run-catchup-ab {self.args['Prefix']}"
+        result = self.fixture_lock("acquire", "-Owner", owner, "-Purpose", "same owner check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        lock = json.loads(result.stdout)["lock"]
+        output = self.preflight("shared lock")
+        for detail in (owner, lock["purpose"], lock["expiresLocal"]):
+            self.assertIn(detail, output)
+
+    def test_preflight_allows_expired_shared_lock_without_changes(self):
+        self.install_lock_helper()
+        result = self.fixture_lock("acquire", "-Owner", "other", "-Purpose", "expired check", "-LeaseMinutes", "-1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(self.preflight(), r"(?m)^OK   shared lock\b")
+
+    def test_preflight_rejects_expired_shared_lock_with_changes(self):
+        self.install_lock_helper()
+        result = self.fixture_lock("acquire", "-Owner", "other", "-Purpose", "expired check", "-LeaseMinutes", "-1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        saved = self.settings_backup / self.limiter.name
+        changed = self.fixture_lock("add-change", "-Id", json.loads(result.stdout)["lock"]["id"],
+                                    "-Path", str(self.limiter), "-Backup", str(saved))
+        self.assertEqual(changed.returncode, 0, changed.stdout)
+        output = self.preflight("shared lock")
+        self.assertIn(str(self.limiter), output)
+        self.assertIn(str(saved), output)
+
+    def test_shared_lock_renews_for_sixty_minutes_before_launch_and_restore(self):
+        self.install_lock_helper()
+        result = self.run_lock_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        events = (self.temp / "lock-events").read_text(encoding="utf-8").splitlines()
+        self.assertIn("acquire 60", events)
+        self.assertEqual(events[-5:], ["renew 60", "launch", "renew 60", "restore 10", "release"])
+
+    def test_shared_lock_final_renew_failure_warns_and_restores(self):
+        self.install_lock_helper()
+        result = self.run_lock_fixture(failure="final-renew")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("before restoring settings", result.stdout)
+        self.assertIn("renew failed (exit 1)", result.stdout)
+        self.assertIn("fixture renew stderr", result.stdout)
+        self.assertIn("Restored settings from", result.stdout)
+        self.assertEqual(self.limiter.read_bytes(), LIMITER)
+        self.assertEqual(self.ini.read_bytes(), MO2_INI)
+        self.assertFalse(self.override.exists())
+        self.assertFalse(self.lock_path.exists())
+
+    def test_shared_lock_acquire_uses_last_stdout_json_and_ignores_stderr(self):
+        self.install_lock_helper()
+        result = self.run_lock_fixture(acquire_output="noisy")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("trace=catchup-ab fps=30 handlers=174", result.stdout)
+        self.assertNotIn("fixture acquire stderr", result.stdout)
+        self.assertFalse(self.lock_path.exists())
+        events = (self.temp / "lock-events").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(events.count("status"), 1, events)
+
+    def test_shared_lock_recovers_acquire_id_from_status_on_invalid_json(self):
+        self.install_lock_helper()
+        result = self.run_lock_fixture(acquire_output="invalid")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("trace=catchup-ab fps=30 handlers=174", result.stdout)
+        self.assertFalse(self.lock_path.exists())
+        events = (self.temp / "lock-events").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(events[:3], ["status", "acquire 60", "status"])
+
+    def test_shared_lock_rejects_status_from_other_owner_after_invalid_acquire_json(self):
+        self.install_lock_helper()
+        result = self.run_lock_fixture(acquire_output="invalid-other-owner")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Status did not report an active lock", result.stdout)
+        self.assertFalse(self.settings_backup.exists())
+        self.assertEqual(json.loads(self.lock_path.read_text(encoding="utf-8"))["owner"], "another runner")
 
     def test_shared_lock_released_after_successful_run(self):
         self.install_lock_helper()

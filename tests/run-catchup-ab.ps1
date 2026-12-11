@@ -33,6 +33,7 @@ $lockIdFile = Join-Path $backup 'lock-id'
 $lockHelper = Join-Path $Mo2Root 'TOOLS\mo2-lock.ps1'
 $lockPath = Join-Path $Mo2Root '.mo2-lock.json'
 $lockOwner = "run-catchup-ab $Prefix"
+$lockLeaseMinutes = 60
 $profile = 'APB-CatchUp-Test'
 $testMod = 'APB CatchUp Test'
 $profileDir = Join-Path $Mo2Root "profiles\$profile"
@@ -168,14 +169,39 @@ function Assert-NoPending {
 
 function Invoke-SharedLock([string]$Action, [string[]]$Arguments, [switch]$AllowMissingLock) {
     $PSNativeCommandUseErrorActionPreference = $false
-    $result = & pwsh -NoProfile -NonInteractive -File $lockHelper $Action @Arguments -LockPath $lockPath 2>&1
+    $result = @(& pwsh -NoProfile -NonInteractive -File $lockHelper $Action @Arguments -LockPath $lockPath 2>&1)
     $code = $LASTEXITCODE
+    # PowerShell preserves redirected native stderr as ErrorRecord objects.
+    $stdout, $stderr = $result.Where({ $_ -isnot [System.Management.Automation.ErrorRecord] }, 'Split')
+    $diagnostics = if ($stderr.Count) { " Stderr: $($stderr -join ' ')" }
     if ($code) {
-        $message = "MO2 shared lock $Action failed (exit $code): $($result -join ' ')"
+        $message = "MO2 shared lock $Action failed (exit $code): $($stdout -join ' ')$diagnostics"
         if ($AllowMissingLock -and $code -eq 6) { Write-Warning $message; return }
         throw $message
     }
-    $result | ConvertFrom-Json
+
+    $json = $stdout | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
+    try {
+        if (-not $json) { throw 'No JSON object on stdout.' }
+        $response = ConvertFrom-Json -InputObject $json
+        if ($Action -eq 'acquire' -and -not $response.lock.id) { throw 'No lock id in the acquire response.' }
+        return $response
+    } catch {
+        $problem = $_.Exception.Message
+    }
+
+    if ($Action -eq 'acquire') {
+        try {
+            $status = Invoke-SharedLock status
+            if ($status.locked -and $status.expired -eq $false -and $status.lock.owner -ceq $lockOwner -and $status.lock.id) {
+                return $status
+            }
+            $problem += ' Status did not report an active lock with an id owned by this runner.'
+        } catch {
+            $problem += " Could not read lock status: $($_.Exception.Message)"
+        }
+    }
+    throw "MO2 shared lock $Action returned an invalid response: $problem$diagnostics"
 }
 
 function Release-SharedLock([string]$Id, [switch]$Restored, [switch]$AllowMissingLock) {
@@ -193,9 +219,14 @@ function Test-Prerequisites {
         'shared lock' = {
             if (-not [IO.File]::Exists($lockHelper)) { return 'helper missing' }
             $status = Invoke-SharedLock status
-            if ($status.locked -and -not $status.expired -and $status.lock.owner -ne $lockOwner) {
+            if ($status.locked -and -not $status.expired) {
                 throw "Held by '$($status.lock.owner)' for '$($status.lock.purpose)' until $($status.lock.expiresLocal)."
             }
+            if ($status.locked -and @($status.lock.changes).Count) {
+                $changes = foreach ($change in $status.lock.changes) { "'$($change.path)' (backup '$($change.backup)')" }
+                throw "Expired lock lists pending changes: $($changes -join ', ')."
+            }
+            if ($status.running) { throw "Close the game and MO2 first. Running: $($status.running -join ', ')." }
         }
         'MO2 executable' = { [IO.File]::OpenRead($mo2).Dispose() }
         'ModOrganizer.ini' = { [IO.File]::OpenRead($moIni).Dispose() }
@@ -1119,8 +1150,7 @@ function Invoke-CatchupRuns {
     if ([IO.File]::Exists($lockHelper)) {
         $purpose = "TraceMode=$TraceMode Limits=$($frameLimits -join ',') Repeat=$Repeat"
         $sharedLockId = (Invoke-SharedLock acquire @('-Owner', $lockOwner, '-Purpose', $purpose,
-            '-Profile', $profile, '-LeaseMinutes', '30')).lock.id
-        if (-not $sharedLockId) { throw 'MO2 shared lock acquire returned no id.' }
+            '-Profile', $profile, '-LeaseMinutes', $lockLeaseMinutes)).lock.id
     } else {
         Write-Warning "MO2 shared lock helper missing at '$lockHelper'. Running without the shared lock."
     }
@@ -1166,7 +1196,7 @@ function Invoke-CatchupRuns {
                     continue
                 }
                 if ($sharedLockId) {
-                    $null = Invoke-SharedLock renew @('-Id', $sharedLockId, '-LeaseMinutes', '30')
+                    $null = Invoke-SharedLock renew @('-Id', $sharedLockId, '-LeaseMinutes', $lockLeaseMinutes)
                 }
                 Write-Host "Starting $name ($index of $($Repeat * $frameLimits.Count))"
                 try {
@@ -1178,6 +1208,13 @@ function Invoke-CatchupRuns {
             }
         }
     } finally {
+        if ($sharedLockId) {
+            try {
+                $null = Invoke-SharedLock renew @('-Id', $sharedLockId, '-LeaseMinutes', $lockLeaseMinutes)
+            } catch {
+                Write-Warning "Could not renew MO2 shared lock '$sharedLockId' before restoring settings. $($_.Exception.Message)"
+            }
+        }
         try { Restore-Settings 10 } catch {
             $restoreProblem = $_.Exception.Message
             Write-Host "Settings still pending in '$backup'. Close Skyrim and MO2 and repeat this command with -Recover. $restoreProblem"
