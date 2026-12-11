@@ -7,18 +7,23 @@
 #include "NativeClassification.h"
 #include "QueueOrder.h"
 #include "SlowFrameReport.h"
+#include "StatsLine.h"
 #include "StretchReport.h"
+#include "WorkTiming.h"
 
 #include <algorithm>
+#include <array>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <latch>
 #include <limits>
 #include <share.h>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,6 +35,106 @@ namespace
             std::cerr << description << '\n';
             std::exit(1);
         }
+    }
+
+    void CheckWorkTiming()
+    {
+        WorkTiming::Accumulator timing;
+        timing.Add(0, 4, 0);
+        const auto queueOnly = timing.Take();
+        Check(queueOnly.sumNS == 0 && queueOnly.maxNS == 0 && queueOnly.maxQueue == 4 && queueOnly.maxOverflow == 0,
+            "A zero-duration sample still updates the observed queue length");
+
+        timing.Add(120, 4, 1);
+        timing.Add(350, 2, 1);
+        timing.Add(100, 0, 3);
+        const auto first = timing.Take();
+        Check(first.sumNS == 570 && first.maxNS == 350 && first.maxQueue == 4 && first.maxOverflow == 3,
+            "Timing sums durations and tracks each maximum independently");
+        const auto empty = timing.Take();
+        Check(empty.sumNS == 0 && empty.maxNS == 0 && empty.maxQueue == 0 && empty.maxOverflow == 0,
+            "Taking the timing totals clears every counter");
+
+        constexpr std::uint64_t samplesPerWorker = 4'000;
+        std::array<std::jthread, 4> workers;
+        std::latch start(1);
+        std::uint64_t expectedSum = 0;
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+            const std::uint64_t sample = i + 1;
+            expectedSum += sample * samplesPerWorker;
+            workers[i] = std::jthread([&, sample] {
+                start.wait();
+                for (std::uint64_t j = 0; j < samplesPerWorker; ++j) {
+                    timing.Add(sample, 2 * sample, 3 * sample);
+                }
+            });
+        }
+        start.count_down();
+
+        WorkTiming::Totals combined;
+        const auto drain = [&] {
+            const auto taken = timing.Take();
+            Check((taken.sumNS == 0) == (taken.maxNS == 0) && taken.sumNS >= taken.maxNS &&
+                    taken.maxQueue == 2 * taken.maxNS && taken.maxOverflow == 3 * taken.maxNS,
+                "A concurrent drain keeps the duration and queue maxima in the same window");
+            combined.sumNS += taken.sumNS;
+            combined.maxNS = std::max(combined.maxNS, taken.maxNS);
+        };
+        for (std::uint64_t i = 0; i < samplesPerWorker; ++i) {
+            drain();
+        }
+        for (auto& worker : workers) {
+            worker.join();
+        }
+        drain();
+        Check(combined.sumNS == expectedSum && combined.maxNS == workers.size(),
+            "Concurrent samples are counted once and keep the largest duration");
+    }
+
+    void CheckStatsLine()
+    {
+        const VMCatchUp::Stats stats{
+            .frames = 8,
+            .slowFrames = 7,
+            .belowEngageFrames = 6,
+            .engagedFrames = 5,
+            .cycles = 13,
+            .taskletCycles = 12,
+            .extraCalls = 21,
+            .leftoverTasklets = 2,
+            .idleStops = 3,
+            .timeStops = 4,
+            .blockedStops = 9,
+            .blockedSkips = 10,
+            .guardViolations = 15,
+            .directChanges = 16,
+            .frontSkips = 11,
+            .orderRebuilds = 14,
+            .frozenStops = 17,
+            .heldFrames = 18,
+            .overrunPauses = 19,
+            .gateCloses = 20,
+            .extraMS = 2.368,
+            .maxFrameExtraMS = 0.875,
+            .intervalMS = 204.5,
+            .maxUpdateMS = 0.525,
+            .maxBatchMS = 0.316,
+            .maxBatchTasklets = 23,
+            .slowestBatchTasklets = 22,
+            .scan = { 433'600, 150'000, 24, 25 },
+            .frameWork = { 2'164'000, 950'000 },
+            .maxFrameMS = 31.125,
+            .longGaps = 26,
+            .maxGapMS = 1250.250
+        };
+        constexpr std::string_view expected =
+            "VM catch-up: frames=8 slow=7 below_engage=6 engaged=5 avg_frame_ms=25.56 extra_cycles=13 with_tasklets=12 extra_calls=21 leftover_tasklets=2 idle_stops=3 "
+            "time_stops=4 blocked_stops=9 blocked_skips=10 front_skips=11 order_rebuilds=14 guard_violations=15 direct_changes=16 frozen_stops=17 held_frames=18 overrun_pauses=19 gate_closes=20 extra_ms_per_frame=0.2960 max_frame_extra_ms=0.875 max_update_ms=0.525 "
+            "max_batch_ms=0.316 slowest_batch_tasklets=22 max_batch_tasklets=23 "
+            "scan_ms_per_frame=0.0542 max_scan_ms=0.150 max_scan_queue=24 max_scan_overflow=25 "
+            "frame_work_ms_per_frame=0.2705 max_frame_work_ms=0.950 max_frame_ms=31.125 long_gaps=26 max_gap_ms=1250.250";
+        Check(VMCatchUp::FormatStatsLine(stats) == expected, "The summary keeps field order, precision, and per-frame units");
+        Check(VMCatchUp::FormatStatsLine({}).empty(), "A summary with no counted frames is empty");
     }
 
     // Simulates frames where every allowed cycle finds work, and returns the cycles run.
@@ -182,6 +287,8 @@ namespace
 
 int main()
 {
+    CheckWorkTiming();
+    CheckStatsLine();
     constexpr std::uint64_t frameLoad = 41;
     Check(CatchUpPolicy::SameLoadGeneration(frameLoad, frameLoad),
         "A queue operation may use marks from the current load");

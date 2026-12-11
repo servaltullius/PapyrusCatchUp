@@ -6,6 +6,7 @@
 #include "NativeClassification.h"
 #include "QueueOrder.h"
 #include "SlowFrameReport.h"
+#include "StatsLine.h"
 #include "StretchReport.h"
 
 #include "RE/F/FunctionMessage.h"
@@ -28,6 +29,14 @@ namespace
     using VirtualMachine = RE::BSScript::Internal::VirtualMachine;
     using JobsFn = void(JobList*);
     using SubmitFn = void(JobList*, JobList*, std::uint64_t);
+
+    std::uint64_t Nanoseconds(Clock::duration elapsed) noexcept
+    {
+        if (elapsed < Clock::duration::zero()) {
+            return 0;
+        }
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    }
 
     // Address Library IDs (SE 1.5.97, AE 1.6.x) for the gameplay VM job and queue functions.
     constexpr auto vmUpdateJobID = REL::RelocationID(38118, 39074);
@@ -269,6 +278,8 @@ namespace
     VMCatchUp::Settings settings;
     VMCatchUp::GateFn* gameplayGate{};
     VMCatchUp::Stats stats{};
+    WorkTiming::Accumulator scanWork;
+    WorkTiming::Accumulator frameWork;
     Clock::time_point previousCycle{};
     // Since when RunExtraCycles has found the gate closed, in how many VM updates, and whether
     // ReportClosedGate has said so.
@@ -598,16 +609,30 @@ namespace
 
         void RecordCarried()
         {
+            // This also runs on the load-generation early return, after both locks and waiting are released.
+            struct ScanTimer
+            {
+                Clock::time_point start{ Clock::now() };
+                std::uint64_t linked{};
+                std::uint64_t overflow{};
+
+                ~ScanTimer() noexcept
+                {
+                    scanWork.Add(Nanoseconds(Clock::now() - start), linked, overflow);
+                }
+            } timing;
             const auto snapshotLoad = loadGeneration.load(std::memory_order_acquire);
             auto* vm = VirtualMachine::GetSingleton();
             std::vector<RE::VMStackID> waiting;
             if (vm) {
                 RE::BSSpinLockGuard guard(vm->funcQueueLock);
                 for (auto* node = vm->funcMsgQueue.head; node; node = node->next) {
+                    ++timing.linked;
                     if (const auto* stack = reinterpret_cast<const Message*>(node->elem)->stack.get()) {
                         waiting.push_back(stack->stackID);
                     }
                 }
+                timing.overflow = vm->overflowFuncMsgs.size();
                 for (const auto& message : vm->overflowFuncMsgs) {
                     if (const auto* stack = message.stack.get()) {
                         waiting.push_back(stack->stackID);
@@ -1824,25 +1849,29 @@ namespace
         return std::clamp(value * stockUpdateShare, minimumUpdateMS, maximumUpdateMS);
     }
 
+    // Called with stateLock held.
+    VMCatchUp::Stats TakeStats()
+    {
+        auto result = std::exchange(stats, {});
+        result.scan = scanWork.Take();
+        result.frameWork = frameWork.Take();
+        return result;
+    }
+
     // One report line from the counters since the last one; nothing when no frame was counted.
     void LogStats()
     {
         if (stats.frames == 0) {
             return;
         }
-        SKSE::log::info(
-            "VM catch-up: frames={} slow={} below_engage={} engaged={} avg_frame_ms={:.2f} extra_cycles={} with_tasklets={} extra_calls={} leftover_tasklets={} idle_stops={} "
-            "time_stops={} blocked_stops={} blocked_skips={} front_skips={} order_rebuilds={} guard_violations={} direct_changes={} frozen_stops={} held_frames={} overrun_pauses={} gate_closes={} extra_ms_per_frame={:.4f} max_frame_extra_ms={:.3f} max_update_ms={:.3f} "
-            "max_batch_ms={:.3f} slowest_batch_tasklets={} max_batch_tasklets={}",
-            stats.frames, stats.slowFrames, stats.belowEngageFrames, stats.engagedFrames,
-            stats.intervalMS / static_cast<double>(stats.frames), stats.cycles,
-            stats.taskletCycles, Chain::extraCalls.exchange(0, std::memory_order_relaxed), stats.leftoverTasklets, stats.idleStops,
-            stats.timeStops, stats.blockedStops, stats.blockedSkips,
-            Chain::frontSkips.exchange(0, std::memory_order_relaxed), Chain::orderRebuilds.exchange(0, std::memory_order_relaxed),
-            Chain::violations.exchange(0, std::memory_order_relaxed), Chain::directChanges.exchange(0, std::memory_order_relaxed),
-            stats.frozenStops, stats.heldFrames,
-            stats.overrunPauses, stats.gateCloses, stats.extraMS / static_cast<double>(stats.frames), stats.maxFrameExtraMS, stats.maxUpdateMS,
-            stats.maxBatchMS, stats.slowestBatchTasklets, stats.maxBatchTasklets);
+        stats.extraCalls = Chain::extraCalls.exchange(0, std::memory_order_relaxed);
+        stats.frontSkips = Chain::frontSkips.exchange(0, std::memory_order_relaxed);
+        stats.orderRebuilds = Chain::orderRebuilds.exchange(0, std::memory_order_relaxed);
+        stats.guardViolations = Chain::violations.exchange(0, std::memory_order_relaxed);
+        stats.directChanges = Chain::directChanges.exchange(0, std::memory_order_relaxed);
+        stats.scan = scanWork.Take();
+        stats.frameWork = frameWork.Take();
+        SKSE::log::info("{}", VMCatchUp::FormatStatsLine(stats));
         stats = {};
     }
 
@@ -1960,7 +1989,7 @@ namespace
     // Returns whether the hooks collect during the next frame: the gate is open and the smoothed
     // frame rate is below the engage rate. Only a frame they collected in may run extra cycles, so
     // above the engage rate every hook passes its call straight through.
-    bool RunExtraCycles(JobList* jobs)
+    bool RunExtraCycles(JobList* jobs, bool& countedFrame)
     {
         const auto frameLoad = ReadLoadGenerations();
         const std::lock_guard lock(stateLock);
@@ -1995,12 +2024,19 @@ namespace
         // A frame the hooks did not collect in gets no extra cycles from the policy.
         const unsigned allowed = policy.BeginFrame(intervalMS, Chain::Active());
         const bool engaged = policy.Engaged();
-        if (intervalMS <= 0.0 || intervalMS > CatchUpPolicy::maxIntervalMS) {
+        const bool longGap = intervalMS > CatchUpPolicy::maxIntervalMS;
+        if (intervalMS <= 0.0 || longGap) {
             // No interval yet, or a pause or load rather than a gameplay frame: the policy has reset.
+            if (longGap && loadedAt.load(std::memory_order_acquire) <= last.time_since_epoch().count()) {
+                ++stats.longGaps;
+                stats.maxGapMS = std::max(stats.maxGapMS, intervalMS);
+            }
             return engaged;
         }
         ++stats.frames;
+        countedFrame = true;
         stats.intervalMS += intervalMS;
+        stats.maxFrameMS = std::max(stats.maxFrameMS, intervalMS);
         if (intervalMS > policy.TargetMS()) {
             ++stats.slowFrames;
         }
@@ -2253,9 +2289,15 @@ namespace
     void ResetGameplayJobs(JobList* jobs)
     {
         originalReset(jobs);
-        const bool collect = RunExtraCycles(jobs);
+        const auto start = Clock::now();
+        bool countedFrame = false;
+        const bool collect = RunExtraCycles(jobs, countedFrame);
         // Calls left in the queue run in the next stock update.
         Chain::EndFrame(collect);
+        if (countedFrame) {
+            // A report written in RunExtraCycles leaves this completed sample for the next report.
+            frameWork.Add(Nanoseconds(Clock::now() - start));
+        }
     }
 }
 
@@ -2316,7 +2358,7 @@ bool VMCatchUp::Install(const Settings& requested, GateFn* gate)
         settings = sanitized;
         policy.Configure(settings.targetHz, settings.maxPasses, settings.engageHz);
         gameplayGate = gate;
-        stats = {};
+        (void)TakeStats();
         previousCycle = {};
         nextLog = {};
         stretch = {};
@@ -2441,8 +2483,9 @@ std::vector<std::pair<std::string, std::uint64_t>> VMCatchUp::TakeBlockers()
 
 VMCatchUp::Stats VMCatchUp::ReadAndResetStats()
 {
+    // A mid-frame read can put the frame count and the finished frame work in different windows.
     const std::lock_guard lock(stateLock);
-    auto result = std::exchange(stats, {});
+    auto result = TakeStats();
     result.guardViolations = Chain::violations.exchange(0, std::memory_order_relaxed);
     result.extraCalls = Chain::extraCalls.exchange(0, std::memory_order_relaxed);
     result.directChanges = Chain::directChanges.exchange(0, std::memory_order_relaxed);

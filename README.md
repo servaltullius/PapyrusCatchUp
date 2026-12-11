@@ -198,6 +198,20 @@ Skyrim SE 1.5.97 및 AE 1.6.640 / 1.6.659(GOG) / 1.6.1130 / 1.6.1170 / 1.6.1179(
 
 60초마다 `PapyrusCatchUp.log`에 그 사이의 프레임 수(`frames`), 목표 속도보다 느렸던 프레임 수(`slow`, 목표 84에서는 70 FPS 프레임도 포함), 개입 기준보다 느렸던 프레임 수(`below_engage`, 0.3.2부터. 실제로 50 FPS 아래였던 프레임), 평균이 개입 기준 아래였던 프레임 수(`engaged`), 추가 순환 수, 추가 순환이 실행한 대기열 호출 수(`extra_calls`), 순환 직전에 대기 중이던 태스크릿 수(`leftover_tasklets`), 규칙 때문에 순환을 시작하지 않은 프레임 수(`blocked_skips`)와 도중에 멈춘 횟수(`blocked_stops`), 지나치기 옵션이 지나친 호출 수(`front_skips`)와 대기열을 다시 짠 횟수(`order_rebuilds`), 게이트가 닫힌 횟수(`gate_closes`), 규칙 위반 수(`guard_violations`), 태스크릿에서 바로 실행된 변경 네이티브 수(`direct_changes`), 프레임당 추가 시간, 가장 오래 걸린 `Update`와 태스크릿 묶음의 시간을 기록합니다.
 
+`VM catch-up: frames=…` 줄의 끝에는 대기열 검사, 프레임 끝 작업, 긴 간격을 기록합니다. 시간은 ms 단위입니다.
+
+- `scan_ms_per_frame`은 `carried`가 순정 VM 갱신 뒤 대기열을 훑어 추적 표식을 다시 만드는 데 쓴 시간의 합을 `frames`로 나눈 값입니다. 잠금 대기 시간도 포함하며 `accelerate`에서는 0입니다. 스캔은 개입한 프레임마다 재며, 게이트가 닫히거나 긴 간격으로 집계에서 빠지는 경계 프레임의 스캔도 들어갈 수 있습니다.
+- `max_scan_ms`는 대기열 검사 한 번에 걸린 가장 긴 시간입니다.
+- `max_scan_queue`는 검사에서 본 연결 대기열 길이의 최댓값입니다.
+- `max_scan_overflow`는 검사에서 본 오버플로 대기열 길이의 최댓값입니다.
+- `frame_work_ms_per_frame`은 `frames`에 집계된 프레임에서 순정 작업 목록 초기화 뒤 추가 순환의 검사·실행과 프레임 끝 정리에 쓴 시간의 합을 `frames`로 나눈 값입니다. 잠금 대기 시간도 포함합니다.
+- `max_frame_work_ms`는 이렇게 잰 프레임 끝 작업 한 번에 걸린 가장 긴 시간입니다.
+- `max_frame_ms`는 `frames`에 들어간 게임플레이 VM 갱신 간격 중 가장 긴 값입니다. 1초 이하의 간격을 집계합니다.
+- `long_gaps`는 게이트가 열리고 훅이 온전한 상태에서 1초를 넘어 `frames`에서 빠진 간격의 수입니다. 메뉴나 일시 정지로 생긴 간격도 들어갈 수 있고, 로드를 넘은 간격은 빠집니다.
+- `max_gap_ms`는 그 1초 초과 간격 중 가장 긴 값입니다.
+
+개별 pop·dispatch와 `accelerate`의 호출별 판정에는 따로 시간을 재지 않습니다. 추가 순환 안에서 실행된 비용과 이 DLL의 로그 쓰기 시간은 프레임 끝 작업 시간에 함께 들어갑니다. 1분 요약 줄을 쓴 집계 프레임의 작업 시간은 다음 줄에 들어갑니다.
+
 60초 주기 줄만으로는 추가 순환이 그 1분 안의 언제 돌았는지 알 수 없고, 주기 중간에 게임이 튕기면 그 1분은 아예 남지 않습니다. 그래서 0.3.2-exp1 다음 빌드(아직 미배포)부터는 추가 순환이 이어지는 구간의 시작과 끝을 바로 한 줄씩 남깁니다.
 
 - **시작** (`VM catch-up: extra cycles started …`): 게임을 켠 뒤나 로드(세이브 로드, 새 게임, 로딩 화면이 닫힘) 뒤 처음 돌 때, 그리고 30초 이상 쉬었다가 다시 돌 때입니다. 그 프레임의 첫 추가 순환이 실행되기 직전에 쓰므로, 그 순환 안에서 튕겨도 남습니다. 쉰 시간, 그 프레임의 간격, 개입 판단에 쓰는 평균 간격과 개입 기준이 들어갑니다.
@@ -529,6 +543,8 @@ xmake run catchup_policy_tests
 [실행 확인 기록 (11-11)](verification/Release-Path-Check-2026-11-11.log)
 
 Save93 장비 변경 비교는 `xmake build APBGameplayTrace`로 시험 DLL을 빌드한 뒤, PowerShell에서 `./tests/run-catchup-ab.ps1 -Prefix save93 -Preflight`로 준비 상태를 확인하고 같은 명령에서 `-Preflight`를 빼 실행합니다. 기본값은 30·42 FPS를 번갈아 두 번씩 측정하며, 목표 84 FPS·개입 50 FPS의 accelerate 모드에서 읽기 전용 추월을 켜고 Papyrus Tweaks의 네이티브 호출 가속은 끕니다. 게임 창을 앞에 두세요. 결과는 `captures/save93/`에 남습니다. `python tests/summarize_catchup_runs.py captures/save93`으로 전면 비율 95% 이상인 회차를 핸들러 수별로 비교합니다. `-TraceMode`로 다른 비교를 고릅니다(`catchup-target`은 켠 상태에서 목표 50과 60, `catchup-direct`는 태스크릿 직접 판정의 켬과 끔). 회차별 분석은 실행 폴더마다 `summary.txt`에 남습니다.
+
+실행기는 실행마다 만든 토큰(`APB_CAPTURE_ID` 환경 변수)으로 그 실행의 MO2·SKSE 로더·게임을 가립니다. 실행 명령이 게임을 찾기 전에 끝나도 토큰이 맞는 게임을 찾아 측정을 이어 가고, 측정하지 못하면 토큰이 맞는 프로세스만 닫습니다. 토큰이 없는 Skyrim이나 SKSE 로더가 떠 있으면 MO2를 닫지 않고 `summary.txt`에 안내를 남기니, 그때는 직접 닫으세요. 측정 중에는 실행기가 띄운 MO2로 다른 프로그램을 실행하지 마세요. 그 프로세스도 토큰을 물려받아 이 실행의 것으로 보입니다.
 
 `catchup-soak`은 화이트런 외부와 여관을 8번 오가며 장비 변경을 반복하고, `APB_CATCHUP_ON`으로 조건을 정합니다(`none` 미설치, `0` 설치만, `dry` 훅 수집만, `1` 추가 순환). 퀘스트 시험용 `APBQuestProbe`(`xmake build APBQuestProbe`)는 `APB_QUEST_PROBE=survey`일 때 세이브를 차례로 불러와 퀘스트 단계를 기록합니다. 이 실행을 감싸던 `run-quest-survey.ps1`은 저장소에 없습니다. `python tests/save_catalog.py <프로필 폴더> <세이브 또는 폴더>...`는 세이브의 플러그인 목록이 프로필에서 모두 켜져 있는지 확인합니다. 복제 프로필의 `[Papyrus]`에 `bEnableProfiling=1`이 필요합니다.
 

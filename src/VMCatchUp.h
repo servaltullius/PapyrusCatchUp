@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WorkTiming.h"
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -86,6 +88,11 @@ namespace VMCatchUp
         double maxBatchMS;
         std::uint32_t maxBatchTasklets;
         std::uint32_t slowestBatchTasklets;
+        WorkTiming::Totals scan;
+        WorkTiming::Totals frameWork;
+        double maxFrameMS;
+        std::uint64_t longGaps;
+        double maxGapMS;
     };
 
     // Returns true when the host considers the game in normal gameplay.

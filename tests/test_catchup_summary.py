@@ -91,6 +91,31 @@ class CatchUpReports(unittest.TestCase):
         write_capture(cls.series / "03-30", 30,
                       [(e, n, ms, fg) for (e, n, _, fg), ms in zip(TRIALS, second_ms)])
 
+    def test_release_summary_with_work_timing(self):
+        log = Path(self.temp.name) / "PapyrusCatchUp-work-timing.log"
+        summary = (
+            "VM catch-up: frames={frames} slow={frames} below_engage={frames} engaged=2 avg_frame_ms=25.00 "
+            "extra_cycles={cycles} with_tasklets={cycles} extra_calls={calls} leftover_tasklets=0 "
+            "idle_stops=2 time_stops=0 blocked_stops=0 "
+            "blocked_skips=0 front_skips=0 order_rebuilds=0 guard_violations=0 direct_changes=0 frozen_stops=0 "
+            "held_frames=0 overrun_pauses=0 gate_closes=0 extra_ms_per_frame=0.1000 max_frame_extra_ms=0.400 "
+            "max_update_ms=0.200 max_batch_ms=0.200 slowest_batch_tasklets=2 max_batch_tasklets=2 "
+            "scan_ms_per_frame=0.0500 max_scan_ms=0.120 max_scan_queue=18 max_scan_overflow=2 "
+            "frame_work_ms_per_frame=0.1500 max_frame_work_ms=0.450 max_frame_ms=30.000 long_gaps=1 max_gap_ms=1250.000"
+        )
+        log.write_text(
+            f"[18:58:31.974] [45536] [I] {summary.format(frames=6, cycles=2, calls=5)}\n"
+            f"[18:58:38.036] [45536] [I] {summary.format(frames=3, cycles=1, calls=2)}\n",
+            encoding="utf-8",
+        )
+        report = run_script("summarize_play_logs.py", log)
+        self.assertIn("1 report line(s)", report)
+        self.assertIn("1 line(s) of at most 5 frames kept out of the frame totals", report)
+        self.assertIn("frames 6, average 25.00 ms", report)
+        self.assertIn("extra cycles 3, extra calls 7", report)
+        self.assertIn("0.400", report)
+        self.assertNotIn("could not be read", report)
+
     def test_grouped_drain(self):
         # Supplying both the series and its first launch must count that launch once.
         report = run_script("summarize_catchup_runs.py", self.series, self.first)
