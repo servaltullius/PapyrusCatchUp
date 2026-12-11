@@ -1,0 +1,147 @@
+<div style="max-width:720px;margin:0 auto;background:#eef1f2;color:#1c2226;padding:32px 22px;font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo',sans-serif;font-size:15px;line-height:1.8;word-break:keep-all;">
+
+<p style="margin:0 0 14px 0;"><span style="display:inline-block;border:1px solid #9a6326;color:#9a6326;border-radius:999px;padding:2px 12px;font-size:13px;">● 게임 안 A/B 실측 · AE 1.6.1170 · 대형 모드팩</span></p>
+<p style="margin:0;font-family:'Gowun Batang','바탕',Batang,serif;font-size:30px;font-weight:bold;line-height:1.3;">Script Latency Fix NG 실측</p>
+<p style="margin:4px 0 18px 0;font-family:Consolas,monospace;font-size:13px;letter-spacing:1px;color:#56636b;">순정 vs Script Latency Fix NG vs Papyrus Tweaks 네이티브 가속, 장비 변경 반응과 무거운 스크립트 부하 비교</p>
+
+<div style="background:#ffffff;border-left:4px solid #9a6326;padding:14px 18px;margin:0 0 24px 0;">
+<p style="margin:0 0 8px 0;"><b>한 줄 요약</b></p>
+<ul style="margin:0;padding-left:20px;">
+<li style="margin:0 0 6px 0;">넥서스에 새로 올라온 <b>Script Latency Fix NG</b>(이하 SLF NG)는 장비를 바꿀 때 반응하는 스크립트 하나하나의 처리 시간을 <b>60 FPS에서 약 45%, 30 FPS에서 약 66%</b> 줄였습니다.</li>
+<li style="margin:0 0 6px 0;">Papyrus Tweaks NG의 실험 옵션 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls</span>(이하 PT 가속)는 같은 기준으로 <b>약 55% / 67%</b>였습니다. 보통 스크립트에서는 둘이 비슷합니다.</li>
+<li style="margin:0 0 6px 0;">차이는 <b>다른 모드 함수나 뼈 노드 함수를 쓰는 스크립트</b>에서 납니다. SLF NG는 이런 함수를 가속하지 않고, PT 가속은 가속합니다. 그래서 "모든 스크립트가 끝나는 시간"은 PT 가속이 훨씬 짧습니다.</li>
+<li style="margin:0 0 6px 0;"><b>무거운 부하</b>(스크립트 64개가 동시에 조회 함수를 12만 8천 번)에서는 둘 다 순정보다 30~40배 많이 처리했습니다. PT 가속이 약 30% 더 처리했지만 그동안 <b>90ms 안팎의 끊김이 10번씩 생겨 FPS가 31로</b> 떨어졌고, SLF NG는 <b>59.5 FPS</b>를 유지했습니다.</li>
+<li style="margin:0;">둘은 같이 쓸 수 없습니다. PT 가속이 켜져 있으면 SLF NG의 핵심 기능(FastMode)이 스스로 꺼집니다.</li>
+</ul>
+</div>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">비교한 것</h3>
+<table style="width:100%;border-collapse:collapse;margin:10px 0;background:#ffffff;">
+<tr><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">이름</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">구성</th></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;"><b>순정</b></td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;">Papyrus Tweaks NG 4.2.1은 설치, <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=false</span>. SLF NG 없음.</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;"><b>SLF NG</b></td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;">Script Latency Fix NG 1.1.0 기본 설정. PT 가속은 끔. 로그로 FastMode 켜짐, 함수 497개 표시, 충돌(overlap) 0을 매 실행 확인.</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;"><b>PT 가속</b></td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;vertical-align:top;color:#1c2226;">Papyrus Tweaks NG 4.2.1 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=true</span>, 제외 목록은 클래스 10개(UI, Quest, Debug, Utility 등)와 함수 이름 접두사 88개. SLF NG 없음.</td></tr>
+<tr><td style="padding:8px 10px;font-size:14px;vertical-align:top;color:#1c2226;"><b>+ Catch-Up</b></td><td style="padding:8px 10px;font-size:14px;vertical-align:top;color:#1c2226;">제가 만든 Papyrus Catch-Up(엔진 FPS 50 미만에서만 VM 순환을 같은 프레임에 더 돌림)을 회차마다 껐다 켰습니다. 60 FPS에서는 개입하지 않습니다.</td></tr>
+</table>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">어떻게 쟀나</h3>
+<ul style="margin:6px 0 6px 20px;padding:0;">
+<li style="margin:0 0 6px 0;">스카이림 AE 1.6.1170, SKSE 2.2.8, MO2 대형 모드팩(활성 모드 약 4,380개). 프레임은 SSE Display Tweaks로 <b>30 FPS와 60 FPS</b>에 고정했습니다.</li>
+<li style="margin:0 0 6px 0;">화이트런 외부 세이브를 불러와 플레이어 장비를 <b>250ms 간격으로 12번 벗고 입습니다</b>. 그때마다 장비 이벤트 처리기(OnObjectEquipped / OnObjectUnequipped) 스크립트가 회차당 186~217개 실행됩니다.</li>
+<li style="margin:0 0 6px 0;">계측 SKSE 플러그인이 Papyrus 프로파일러로 각 처리기 스크립트가 <b>실행을 시작한 시각과 끝난 시각</b>을 기록합니다.</li>
+<li style="margin:0 0 6px 0;">조건마다 게임을 새로 켜고, 한 번 켤 때 8회차를 돌렸습니다. 조건 순서를 섞어 30·60 FPS 각각 2번씩 반복했습니다.</li>
+<li style="margin:0;">게임 창이 95% 이상 앞에 있던 회차만 셌습니다(백그라운드 창은 CPU·GPU 배분이 달라집니다).</li>
+</ul>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">결과 1. 스크립트 하나의 처리 시간</h3>
+<p style="margin:0 0 8px 0;">처리기 스크립트 하나가 시작해서 끝날 때까지 걸린 시간입니다. 회차마다 중앙값을 내고, 그 회차 값들의 중앙값을 적었습니다. 괄호는 회차 범위입니다. <b>짧을수록 좋습니다.</b></p>
+
+<div style="background:#ffffff;border:1px solid #c9d2d6;padding:16px 18px;margin:0 0 16px 0;">
+<p style="margin:0 0 10px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">60 FPS (실제 플레이에 가까운 조건)</p>
+<table style="width:100%;border-collapse:collapse;margin:0;">
+<tr><td style="padding:4px 6px;font-size:14px;width:110px;color:#1c2226;">순정</td><td style="padding:4px 6px;"><div style="background:#8a959c;height:16px;width:100%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;width:190px;color:#1c2226;"><b>58.6ms</b> (55.1~62.5)</td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">SLF NG</td><td style="padding:4px 6px;"><div style="background:#2f7d74;height:16px;width:55%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>32.5ms</b> (18.7~53.0) <span style="color:#2f7d74;font-weight:bold;">-45%</span></td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">PT 가속</td><td style="padding:4px 6px;"><div style="background:#9a6326;height:16px;width:45%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>26.5ms</b> (17.8~38.9) <span style="color:#9a6326;font-weight:bold;">-55%</span></td></tr>
+</table>
+<p style="margin:8px 0 0 0;font-size:13px;color:#56636b;">회차 수: 순정 16, SLF NG 16, PT 가속 8. SLF NG 회차의 최댓값(53.0)이 순정 회차의 최솟값(55.1)보다 작습니다.</p>
+</div>
+
+<div style="background:#ffffff;border:1px solid #c9d2d6;padding:16px 18px;margin:0 0 16px 0;">
+<p style="margin:0 0 10px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">30 FPS (무거운 장면 가정)</p>
+<table style="width:100%;border-collapse:collapse;margin:0;">
+<tr><td style="padding:4px 6px;font-size:14px;width:110px;color:#1c2226;">순정</td><td style="padding:4px 6px;"><div style="background:#8a959c;height:16px;width:100%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;width:190px;color:#1c2226;"><b>102.7ms</b> (99.2~108.2)</td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">순정 + Catch-Up</td><td style="padding:4px 6px;"><div style="background:#2c5873;height:16px;width:89%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>91.2ms</b> <span style="color:#2c5873;font-weight:bold;">-11%</span></td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">SLF NG</td><td style="padding:4px 6px;"><div style="background:#2f7d74;height:16px;width:34%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>35.0ms</b> (33.9~65.5) <span style="color:#2f7d74;font-weight:bold;">-66%</span></td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">PT 가속</td><td style="padding:4px 6px;"><div style="background:#9a6326;height:16px;width:33%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>34.2ms</b> (32.9~37.0) <span style="color:#9a6326;font-weight:bold;">-67%</span></td></tr>
+</table>
+<p style="margin:8px 0 0 0;font-size:13px;color:#56636b;">회차 수: 순정 8, 순정 + Catch-Up 8, SLF NG 7, PT 가속 11. SLF NG나 PT 가속에 Catch-Up을 더해도 이 값은 거의 같았습니다(35.1ms, 33.7ms).</p>
+</div>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">결과 2. 모든 스크립트가 끝나는 시간</h3>
+<p style="margin:0 0 8px 0;">장비를 바꾼 뒤 처리기 약 200개가 <b>모두</b> 끝날 때까지의 시간입니다. 가장 늦게 끝나는 스크립트 하나가 이 값을 정합니다. 처리기 수가 같은 순정 회차 대비 비율입니다.</p>
+
+<table style="width:100%;border-collapse:collapse;margin:10px 0;background:#ffffff;">
+<tr><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">구성</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">60 FPS</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">30 FPS</th></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">순정</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">기준 (예: 185ms)</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">기준 (예: 1,418ms)</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">SLF NG</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">-8% (회차 흔들림 안)</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">-15%</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">PT 가속</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;"><b>-57%</b> (예: 81ms)</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;"><b>-91%</b> (예: 125ms)</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">순정 + Catch-Up</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">개입 안 함</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">-29%</td></tr>
+<tr><td style="padding:8px 10px;font-size:14px;color:#1c2226;">SLF NG + Catch-Up</td><td style="padding:8px 10px;font-size:14px;color:#1c2226;">개입 안 함</td><td style="padding:8px 10px;font-size:14px;color:#1c2226;">-71% (예: 392ms)</td></tr>
+</table>
+<p style="margin:0 0 8px 0;font-size:13px;color:#56636b;">예시 값은 처리기 186개 회차의 중앙값입니다. 회차 수는 조건마다 4~11입니다.</p>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">결과 3. 무거운 스크립트 부하</h3>
+<p style="margin:0 0 8px 0;">SLF NG가 본래 겨냥하는 상황을 흉내 냈습니다. 작업 스크립트 64개를 동시에 띄워, 각각 셀 안의 NPC 22~24명에게 바닐라 조회 함수 10종을 2,000번씩 부르게 했습니다. 한 회차에 12만 8천 번입니다. 10종은 <span style="font-family:Consolas,monospace;font-size:13px;">GetDistance</span>, <span style="font-family:Consolas,monospace;font-size:13px;">IsInCombat</span>, <span style="font-family:Consolas,monospace;font-size:13px;">IsDead</span>, <span style="font-family:Consolas,monospace;font-size:13px;">HasKeyword</span>, <span style="font-family:Consolas,monospace;font-size:13px;">GetActorValue</span>, <span style="font-family:Consolas,monospace;font-size:13px;">Is3DLoaded</span>, <span style="font-family:Consolas,monospace;font-size:13px;">GetPositionX</span>, <span style="font-family:Consolas,monospace;font-size:13px;">GetRace</span>, <span style="font-family:Consolas,monospace;font-size:13px;">GetItemCount</span>, <span style="font-family:Consolas,monospace;font-size:13px;">IsInFaction</span>입니다. 모두 SLF NG 가속 목록에 있고 PT 가속의 제외 대상도 아닙니다. 60 FPS 고정, 조건마다 게임을 3번 켜서 9회차씩 쟀습니다.</p>
+
+<table style="width:100%;border-collapse:collapse;margin:10px 0;background:#ffffff;">
+<tr><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">구성</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">초당 처리 호출</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">호출 하나</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">부하 중 FPS</th><th style="padding:8px 10px;text-align:left;background:#2a2f3a;color:#e8eaf0;font-size:14px;">50ms 넘는 프레임</th></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">순정</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">3,951</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">16.1ms</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">59.7</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">0</td></tr>
+<tr><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">SLF NG</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;"><b>117,647</b> (8.9만~13.3만)</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;">0.37ms</td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;"><b>59.5</b></td><td style="padding:8px 10px;border-bottom:1px solid #c9d2d6;font-size:14px;color:#1c2226;"><b>0</b></td></tr>
+<tr><td style="padding:8px 10px;font-size:14px;color:#1c2226;">PT 가속</td><td style="padding:8px 10px;font-size:14px;color:#1c2226;"><b>151,658</b> (14.0만~16.4만)</td><td style="padding:8px 10px;font-size:14px;color:#1c2226;">0.31ms</td><td style="padding:8px 10px;font-size:14px;color:#1c2226;"><b>31.2</b></td><td style="padding:8px 10px;font-size:14px;color:#1c2226;"><b>회차당 10개</b></td></tr>
+</table>
+
+<div style="background:#ffffff;border:1px solid #c9d2d6;padding:16px 18px;margin:0 0 16px 0;">
+<p style="margin:0 0 10px 0;font-family:Consolas,monospace;font-size:12px;letter-spacing:2px;color:#56636b;">부하 중 가장 긴 프레임 (짧을수록 부드러움)</p>
+<table style="width:100%;border-collapse:collapse;margin:0;">
+<tr><td style="padding:4px 6px;font-size:14px;width:110px;color:#1c2226;">순정</td><td style="padding:4px 6px;"><div style="background:#8a959c;height:16px;width:29%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;width:190px;color:#1c2226;"><b>26ms</b> (23~29)</td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">SLF NG</td><td style="padding:4px 6px;"><div style="background:#2f7d74;height:16px;width:24%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>22ms</b> (19~25)</td></tr>
+<tr><td style="padding:4px 6px;font-size:14px;color:#1c2226;">PT 가속</td><td style="padding:4px 6px;"><div style="background:#9a6326;height:16px;width:100%;border-radius:3px;"></div></td><td style="padding:4px 6px;font-size:14px;color:#1c2226;"><b>92ms</b> (88~100)</td></tr>
+</table>
+<p style="margin:8px 0 0 0;font-size:13px;color:#56636b;">60 FPS의 한 프레임은 16.7ms입니다. 순정은 부하 구간이 34초로 길어서, 가끔 생기는 긴 프레임이 더 많이 잡혔습니다.</p>
+</div>
+
+<ul style="margin:6px 0 10px 20px;padding:0;">
+<li style="margin:0 0 6px 0;">순정은 스크립트 하나가 프레임마다 한 번씩만 부를 수 있어, 64 × 60 = 초당 3,840회 근처에서 막힙니다. 측정값 3,951이 이 계산과 맞습니다. 12만 8천 번에 32초가 걸렸습니다.</li>
+<li style="margin:0 0 6px 0;">두 가속은 같은 일을 약 1초에 끝냈습니다. PT 가속이 약 30% 더 빨랐지만, 그 1초 남짓 동안 90ms 안팎의 프레임이 10번 생겨 화면이 끊겼습니다. SLF NG는 프레임이 25ms를 넘지 않았습니다.</li>
+<li style="margin:0;">조회 결과의 참 비율이 세 조건 모두 0.25로 같아서, 같은 일을 실제로 했음을 확인했습니다. SLF NG 로그는 세 번 모두 FastMode 켜짐, 충돌(overlap) 0이었습니다. 왜 이런 차이가 나는지(각 방식이 무엇에 묶이는지)는 프로파일하지 않아 확인하지 못했습니다.</li>
+</ul>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">결과 1과 2가 다른 이유</h3>
+<p style="margin:0 0 10px 0;">순정과 SLF NG에서 가장 늦게 끝난 스크립트는 하이힐 보정 모드의 장비 처리기(<span style="font-family:Consolas,monospace;font-size:13px;">HeelsFixCorrectEffect</span>)였습니다. 한 번 실행에 함수를 26번 부르는데, 그중 아래 함수들이 SLF NG의 가속 목록에 없습니다. 그래서 호출마다 한 프레임씩 기다립니다.</p>
+<ul style="margin:6px 0 10px 20px;padding:0;">
+<li style="margin:0 0 4px 0;"><span style="font-family:Consolas,monospace;font-size:13px;">NetImmerse.HasNode</span>, <span style="font-family:Consolas,monospace;font-size:13px;">NetImmerse.GetNodeScale</span> (SKSE)</li>
+<li style="margin:0 0 4px 0;"><span style="font-family:Consolas,monospace;font-size:13px;">NiOverride.HasNodeTransformPosition</span> (RaceMenu)</li>
+<li style="margin:0;"><span style="font-family:Consolas,monospace;font-size:13px;">Form.GetName</span> (SKSE)</li>
+</ul>
+<p style="margin:0 0 10px 0;">이 처리기 하나만 보면 60 FPS에서 순정 182ms, SLF NG 184ms, PT 가속 42ms였습니다. 나머지 처리기는 SLF NG가 크게 빠르게 했지만, "모두 끝나는 시간"은 이 하나가 정했습니다.</p>
+
+<div style="background:#ffffff;border:1px solid #c9d2d6;padding:14px 18px;margin:0 0 16px 0;">
+<p style="margin:0 0 6px 0;"><b>SLF NG가 이 함수들을 뺀 건 안전 쪽 선택으로 보입니다.</b></p>
+<p style="margin:0 0 6px 0;">제가 Papyrus Catch-Up을 만들며 함수 구현을 읽었을 때, <span style="font-family:Consolas,monospace;font-size:13px;">NetImmerse.HasNode</span>·<span style="font-family:Consolas,monospace;font-size:13px;">GetNodeScale</span>는 뼈대가 압축 저장된 액터에서 찾는 노드가 없으면 <b>노드를 새로 만들어 붙이는</b> 경로가 있었습니다. 이름은 조회지만 실제로는 쓰기입니다. SLF NG 제작자의 이유는 확인하지 못했고, 이건 제 추정입니다.</p>
+<p style="margin:0;">PT 가속은 제외 대상을 클래스 이름과 함수 이름 접두사(Set, Add, Remove 등)로 고릅니다. 그래서 이런 함수와 다른 모드가 등록한 함수도 스크립트 스레드에서 바로 실행합니다. 이번 시험에서 PT 가속이 더 빠른 이유가 이것이고, 동시에 PT 가속에 남아 있는 위험이기도 합니다. 참고로 제 환경에 남아 있던 크래시 덤프 20개와 멈춤 덤프 20개에서는 PT 가속 경로에서 죽은 흔적을 찾지 못했습니다. 다만 다른 스레드에서 나중에 터지는 손상은 이런 방법으로 가릴 수 없습니다.</p>
+</div>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">같이 쓸 수 있나</h3>
+<ul style="margin:6px 0 6px 20px;padding:0;">
+<li style="margin:0 0 6px 0;">Papyrus Tweaks NG의 <span style="font-family:Consolas,monospace;font-size:13px;">bSpeedUpNativeCalls=true</span>와 SLF NG를 같이 넣으면 <b>SLF NG의 FastMode가 스스로 꺼지고</b> 로그에 그렇게 남습니다. SLF NG를 쓰려면 <span style="font-family:Consolas,monospace;font-size:13px;">false</span>로 바꿔야 합니다.</li>
+<li style="margin:0 0 6px 0;">Papyrus Tweaks NG의 <span style="font-family:Consolas,monospace;font-size:13px;">iStackDumpTimeoutMS</span>가 기본값 15000이면 SLF NG의 스택 덤프 멈춤 제거(NoStackDumps)도 꺼집니다. 켜려면 0으로 둡니다.</li>
+<li style="margin:0;">Papyrus Catch-Up은 두 쪽 모두와 같이 돌아갔습니다. 다만 엔진 FPS 50 미만에서만 개입하므로 60 FPS 고정 환경에서는 거의 하는 일이 없습니다.</li>
+</ul>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">측정하면서 틀렸던 점</h3>
+<p style="margin:0 0 10px 0;">처음에는 결과 2(모두 끝나는 시간)만 보고 "SLF NG는 60 FPS에서 효과가 없다"고 판단했습니다. 이 지표는 원래 Catch-Up을 재려고 만든 것이라, 가장 늦은 스크립트 하나가 SLF NG 범위 밖이면 나머지 개선이 전부 가려집니다. 같은 기록을 스크립트 하나 단위로 다시 집계한 것이 결과 1입니다. 남의 모드를 잴 때는 그 모드가 겨냥한 지표로 재야 한다는 걸 배웠습니다.</p>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">이번에 재지 못한 것</h3>
+<ul style="margin:6px 0 6px 20px;padding:0;">
+<li style="margin:0 0 6px 0;">무거운 부하는 합성 부하 하나(64개 루프를 한꺼번에)로만 쟀습니다. 실제 모드의 부하는 이보다 시간에 흩어져 있어서, 끊김의 크기와 횟수는 모드 구성에 따라 다를 수 있습니다.</li>
+<li style="margin:0 0 6px 0;">SLF NG의 다른 기능(스택 덤프 멈춤 제거, Rollover, 오류 문장 생략)은 재지 않았습니다. Rollover는 이 장면의 <span style="font-family:Consolas,monospace;font-size:13px;">Utility.Wait</span> 왕복 시간에서 차이가 보이지 않았습니다.</li>
+<li style="margin:0 0 6px 0;">스크립트 처리 시간은 스크립트가 실행을 시작한 뒤부터 잽니다. 이벤트가 스크립트를 만들기 전의 대기는 들어 있지 않습니다.</li>
+<li style="margin:0 0 6px 0;">스크립트가 남긴 최종 게임 상태가 같은지, 크래시 위험이 다른지는 비교하지 않았습니다.</li>
+<li style="margin:0;">모드 구성 하나, 세이브 하나의 결과입니다. 어떤 모드가 어떤 함수를 부르는지에 따라 차이가 크게 달라집니다.</li>
+</ul>
+
+<h3 style="border-left:5px solid #9a6326;padding-left:10px;margin:32px 0 12px 0;font-size:20px;">정리</h3>
+<div style="background:#ffffff;border-left:4px solid #2f7d74;padding:14px 18px;margin:0 0 12px 0;">
+<p style="margin:0 0 6px 0;"><b>PT 가속을 안 쓰시는 분</b></p>
+<p style="margin:0;">SLF NG는 장비 변경 장면에서 보통 스크립트의 처리 시간을 절반 가까이 줄였고, 무거운 부하에서는 프레임을 지키면서 순정보다 30배 많이 처리했습니다. 함수마다 조건과 잠금을 두는 조심스러운 설계라 써 볼 만합니다.</p>
+</div>
+<div style="background:#ffffff;border-left:4px solid #9a6326;padding:14px 18px;margin:0 0 12px 0;">
+<p style="margin:0 0 6px 0;"><b>PT 가속을 이미 쓰시는 분</b></p>
+<p style="margin:0;">처리 속도는 PT 가속이 조금 더 빠르고, 다른 모드 함수를 많이 부르는 스크립트에서는 훨씬 빠릅니다. 대신 스크립트 호출이 한꺼번에 몰리면 이번 시험처럼 90ms 안팎의 끊김이 생길 수 있고, 쓰기 함수까지 스크립트 스레드에서 돌리는 위험도 안고 갑니다. 끊김 없는 쪽과 더 빠른 쪽 중 무엇을 고를지의 문제입니다. 저는 이 결과를 보고 PT 가속을 끄고 SLF NG로 바꿨습니다.</p>
+</div>
+
+<p style="margin:24px 0 4px 0;font-size:13px;color:#56636b;">Script Latency Fix NG: https://www.nexusmods.com/skyrimspecialedition/mods/202617</p>
+<p style="margin:0 0 4px 0;font-size:13px;color:#56636b;">Papyrus Catch-Up 소스: https://github.com/servaltullius/PapyrusCatchUp</p>
+<p style="margin:0;font-size:13px;color:#56636b;">측정 날짜: 2026-12-11. 수치는 위 조건에서의 측정값이며 환경에 따라 달라질 수 있습니다.</p>
+
+</div>
