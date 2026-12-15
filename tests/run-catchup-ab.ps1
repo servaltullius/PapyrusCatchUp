@@ -15,7 +15,7 @@ param(
     [switch]$Recover,
     [string]$Mo2Root = 'G:\TAKEALOOK',
     [string]$OutputRoot = (Join-Path $PSScriptRoot '..\captures'),
-    [string]$DllPath = (Join-Path $PSScriptRoot '..\build\windows\x64\releasedbg\APBGameplayTrace.dll'),
+    [string]$DllPath = (Join-Path $(if (Test-Path 'G:\skyrim-build' -PathType Container) { 'G:\skyrim-build\PapyrusCatchUp' } else { "$PSScriptRoot\.." }) 'build\windows\x64\releasedbg\APBGameplayTrace.dll'),
     [string]$AddressLibrary = (Join-Path $Mo2Root 'mods\Address Library for SKSE Plugins\SKSE\Plugins\versionlib-1-6-1170-0.bin')
 )
 # One Skyrim process runs all eight Save93 trials. A new process is needed for each FPS limit.

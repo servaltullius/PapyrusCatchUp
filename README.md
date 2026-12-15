@@ -423,6 +423,8 @@ SSE Display Tweaks의 `DynamicUpdateBudget`이 켜져 있으면 예전 예산 �
 
 ## 빌드
 
+Windows에서 `G:/skyrim-build`가 있으면 `G:/skyrim-build/PapyrusCatchUp/build`에 빌드합니다. 없으면 기존 프로젝트의 `build`를 사용합니다. 아래 명령은 Windows SDK를 불러온 x64 개발자 환경에서 xmake 3.1.3으로도 검증했습니다.
+
 VS 2026의 MSVC 14.50과 xmake 3.0.6으로 빌드했습니다. CommonLibSSE-NG는 alandtse v12.1.0 (`8ffc2b74af015f837de53cc02b0cb470a15678e4`)을 사용합니다.
 
 ```powershell
